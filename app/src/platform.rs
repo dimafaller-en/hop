@@ -76,6 +76,10 @@ impl Platform for WinPlatform {
         netif::physical_default_interface()
     }
 
+    fn network_signature(&self) -> Option<String> {
+        netif::physical_default_network().map(|(_, s)| s)
+    }
+
     fn supports_sysproxy(&self) -> bool {
         true
     }
@@ -93,6 +97,10 @@ impl Platform for WinPlatform {
     }
 
     fn needs_pac_server(&self) -> bool {
+        true
+    }
+
+    fn supports_dns_sni(&self) -> bool {
         true
     }
 

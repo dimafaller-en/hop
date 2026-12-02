@@ -12,6 +12,7 @@ use crate::updater::UpdateInfo;
 pub enum ExitKind {
     Own,
     OwnUdp,
+    Proxy,
 }
 
 impl ExitKind {
@@ -20,6 +21,7 @@ impl ExitKind {
         match self {
             ExitKind::Own => "own",
             ExitKind::OwnUdp => "own-udp",
+            ExitKind::Proxy => "proxy",
         }
     }
     /// Порт проверки выхода.
@@ -27,6 +29,7 @@ impl ExitKind {
         match self {
             ExitKind::Own => 1411,
             ExitKind::OwnUdp => 1413,
+            ExitKind::Proxy => 1412,
         }
     }
 }
@@ -103,10 +106,13 @@ pub struct Snapshot {
     pub own_name: Option<String>,
     /// Имя UDP-сервера (Hysteria2), если задан.
     pub own_udp_name: Option<String>,
+    /// Имя внешнего прокси (HTTP/HTTPS/SOCKS), если задан.
+    pub proxy_name: Option<String>,
     /// Выход, на который сейчас выставлены селекторы.
     pub current: Option<ExitKind>,
     pub own_check: Option<ExitCheck>,
     pub own_udp_check: Option<ExitCheck>,
+    pub proxy_check: Option<ExitCheck>,
     pub checked_at: Option<DateTime<Local>>,
     /// Ошибка конфига sing-box (проверка не прошла и т.п.).
     pub config_error: Option<String>,
@@ -127,13 +133,20 @@ impl Snapshot {
             targets,
             own_name,
             own_udp_name,
+            proxy_name: None,
             current: None,
             own_check: None,
             own_udp_check: None,
+            proxy_check: None,
             checked_at: None,
             config_error: None,
             available_update: None,
         }
+    }
+
+    pub fn with_proxy_name(mut self, proxy_name: Option<String>) -> Self {
+        self.proxy_name = proxy_name;
+        self
     }
 
     pub fn has_own(&self) -> bool {
@@ -144,14 +157,19 @@ impl Snapshot {
         self.own_udp_name.is_some()
     }
 
+    pub fn has_proxy(&self) -> bool {
+        self.proxy_name.is_some()
+    }
+
     pub fn has_any(&self) -> bool {
-        self.has_own() || self.has_own_udp()
+        self.has_own() || self.has_own_udp() || self.has_proxy()
     }
 
     pub fn check_of(&self, k: ExitKind) -> Option<ExitCheck> {
         match k {
             ExitKind::Own => self.own_check,
             ExitKind::OwnUdp => self.own_udp_check,
+            ExitKind::Proxy => self.proxy_check,
         }
     }
 
@@ -189,12 +207,15 @@ impl Snapshot {
                     ExitSetting::Auto => {
                         if self.has_own_udp() {
                             ExitKind::OwnUdp
-                        } else {
+                        } else if self.has_own() {
                             ExitKind::Own
+                        } else {
+                            ExitKind::Proxy
                         }
                     }
                     ExitSetting::Own => ExitKind::Own,
                     ExitSetting::OwnUdp => ExitKind::OwnUdp,
+                    ExitSetting::Proxy => ExitKind::Proxy,
                 };
                 if cur == preferred {
                     Level::Green

@@ -1,19 +1,29 @@
 //! Генерация config/sing-box.json.
 
+use std::collections::BTreeSet;
 use std::process::Command;
+use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::hy2::Hy2Link;
 use crate::paths::CorePaths;
+use crate::proxy_link::ProxyLink;
 use crate::settings::write_atomic;
 use crate::state::ExitKind;
 use crate::trojan::TcpLink;
 
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub const DEFAULT_MAIN_PORT: u16 = 1400;
 pub const PORT_CLASH: u16 = 1402;
 pub const DEFAULT_ANTIGRAVITY_PORT: u16 = 1414;
+/// Адрес DNS-подмены: DNS на :53 (sing-box) и пересыльщик на :443 (`sni.rs`).
+pub const LOCAL_IP: &str = "127.0.0.2";
+/// Шифрованный DNS для всех остальных имён (DoH Яндекса) и его начальный адрес.
+pub const DOH_SERVER: &str = "common.dot.dns.yandex.net";
+pub const DOH_BOOT: &str = "77.88.8.8";
 
 pub const ANTHROPIC: &[&str] = &[
     "anthropic.com",
@@ -29,13 +39,62 @@ pub const OPENAI: &[&str] = &[
     "oaistatic.com",
     "oaiusercontent.com",
 ];
-pub const ANTIGRAVITY_SUFFIXES: &[&str] = &["antigravity.google", "antigravity.google.com"];
+pub const ANTIGRAVITY_SUFFIXES: &[&str] = &[
+    "antigravity.google",
+    "antigravity.google.com",
+    "googleapis.com",
+];
+/// Поддомены `*.googleapis.com`, которые не относятся к ИИ/авторизации и могут
+/// давать большой или массовый фоновый трафик — пускаем их в `direct`, минуя прокси и подмену DNS.
+pub const ANTIGRAVITY_DIRECT_GOOGLEAPIS: &[&str] = &[
+    "android.googleapis.com",
+    "clientservices.googleapis.com",
+    "content-autofill.googleapis.com",
+    "content.googleapis.com",
+    "docs.googleapis.com",
+    "drive.googleapis.com",
+    "fcm.googleapis.com",
+    "firebaseinstallations.googleapis.com",
+    "firebaseremoteconfig.googleapis.com",
+    "fonts.googleapis.com",
+    "maps.googleapis.com",
+    "optimizationguide-pa.googleapis.com",
+    "photoslibrary.googleapis.com",
+    "places.googleapis.com",
+    "play.googleapis.com",
+    "routes.googleapis.com",
+    "safebrowsing.googleapis.com",
+    "sheets.googleapis.com",
+    "slides.googleapis.com",
+    "storage.googleapis.com",
+    "translate.googleapis.com",
+    "translation.googleapis.com",
+    "update.googleapis.com",
+    "upload.googleapis.com",
+    "www.googleapis.com",
+    "youtube.googleapis.com",
+    "youtubei.googleapis.com",
+];
 pub const ANTIGRAVITY_API: &[&str] = &[
     "aicode.googleapis.com",
+    "autopush-cloudcode-pa.sandbox.googleapis.com",
     "businessaicode.googleapis.com",
     "cloudcode-pa.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
     "generativelanguage.googleapis.com",
+    "jetski-webchannel.googleapis.com",
+];
+// Хосты входа в аккаунт Google и обмена токенами.
+const GOOGLE_ACCOUNT_HOSTS: &[&str] = &[
+    "accounts.google.com",
+    "myaccount.google.com",
+    "auth.cloud.google",
+    "oauth2.googleapis.com",
+    "oauth2.mtls.googleapis.com",
+    "openidconnect.googleapis.com",
+    "accounts.youtube.com",
+    "accounts.blogger.com",
 ];
 // Эти суффиксы действуют только на входе Antigravity. В PAC остаются правила выше.
 const ANTIGRAVITY_GOOGLE_SUFFIXES: &[&str] = &[
@@ -110,6 +169,10 @@ pub struct Options<'a> {
     pub own: Option<&'a TcpLink>,
     /// UDP-сервер: Hysteria2.
     pub own_udp: Option<&'a Hy2Link>,
+    /// Внешний прокси (HTTP / HTTPS / SOCKS).
+    pub proxy: Option<&'a ProxyLink>,
+    /// Порт проверки внешнего прокси (None -> ExitKind::Proxy.check_port()).
+    pub proxy_check_port: Option<u16>,
     /// Выход, выставленный в селекторах по умолчанию.
     pub default_exit: Option<ExitKind>,
     pub secret: &'a str,
@@ -119,6 +182,16 @@ pub struct Options<'a> {
     pub antigravity_port: u16,
     /// Дополнительные пользовательские домены (суффиксы).
     pub custom_domains: &'a [String],
+    /// Блокировка рекламы: путь к списку (.srs) и исключения. None — выключена.
+    pub ads: Option<(&'a str, &'a [String])>,
+    /// Включать локальный DNS-сервер (127.0.0.2:53) и DoH-резолвер.
+    pub dns_in: bool,
+    /// Включать подмену DNS на 127.0.0.2 (false, если 127.0.0.2:443 занят).
+    pub dns_redirect: bool,
+    /// Пользовательский DoH-сервер (None/пусто -> DOH_SERVER).
+    pub dns_server: Option<&'a str>,
+    /// Bootstrap IP для DoH (None/пусто -> DOH_BOOT).
+    pub dns_bootstrap: Option<&'a str>,
 }
 
 /// Сервер в частной сети Tailscale (100.64.0.0/10 или *.ts.net): не привязываем к физическому адаптеру.
@@ -139,6 +212,20 @@ fn mixed(tag: &str, port: u16) -> Value {
     json!({ "type": "mixed", "tag": tag, "listen": "127.0.0.1", "listen_port": port })
 }
 
+// Один набор точных имён для PAC, общего входа и прозрачного маршрута DNS/SNI.
+pub(crate) fn antigravity_exact_hosts() -> &'static BTreeSet<String> {
+    static HOSTS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+        ANTIGRAVITY_API
+            .iter()
+            .chain(GOOGLE_ACCOUNT_HOSTS)
+            .copied()
+            .map(str::to_owned)
+            .chain(GOOGLE_REGIONAL_SUFFIXES.split_whitespace().map(|tld| format!("accounts.google.{tld}")))
+            .collect()
+    });
+    &HOSTS
+}
+
 fn antigravity_google_suffixes() -> Vec<String> {
     let suffixes = ANTIGRAVITY_GOOGLE_SUFFIXES
         .iter()
@@ -148,7 +235,8 @@ fn antigravity_google_suffixes() -> Vec<String> {
 }
 
 fn antigravity_google_domains() -> Vec<String> {
-    include_absolute_dns_names(ANTIGRAVITY_GOOGLE_DOMAINS.iter().map(|&domain| domain.to_owned()))
+    let domains = ANTIGRAVITY_GOOGLE_DOMAINS.iter().chain(GOOGLE_ACCOUNT_HOSTS).copied();
+    include_absolute_dns_names(domains.map(str::to_owned))
 }
 
 // HTTP CONNECT может передать полное DNS-имя с точкой в конце.
@@ -161,15 +249,24 @@ pub fn build(o: &Options) -> Value {
         mixed("main", o.main_port),
         mixed("antigravity-client", o.antigravity_port),
     ];
+    if o.dns_in {
+        inbounds.push(json!({ "type": "direct", "tag": "dns-in", "listen": LOCAL_IP, "listen_port": 53 }));
+    }
     let mut outbounds = vec![];
     let mut group: Vec<&str> = vec![];
     let mut rules = vec![json!({ "action": "sniff" })];
+    if o.dns_in {
+        rules.push(json!({ "inbound": "dns-in", "action": "hijack-dns" }));
+    }
 
     if let Some(own) = o.own {
         inbounds.push(mixed("chk-own", ExitKind::Own.check_port()));
         let mut ob = own.to_outbound();
         if let Some(name) = o.bind_interface.filter(|_| !via_tailscale(own.host())) {
             ob["bind_interface"] = json!(name);
+        }
+        if o.dns_in && own.host().ends_with(".ts.net") {
+            ob["domain_resolver"] = json!("ts-dns");
         }
         outbounds.push(ob);
         group.push(ExitKind::Own.tag());
@@ -181,9 +278,29 @@ pub fn build(o: &Options) -> Value {
         if let Some(name) = o.bind_interface.filter(|_| !via_tailscale(&udp.host)) {
             ob["bind_interface"] = json!(name);
         }
+        if o.dns_in && udp.host.ends_with(".ts.net") {
+            ob["domain_resolver"] = json!("ts-dns");
+        }
         outbounds.push(ob);
         group.push(ExitKind::OwnUdp.tag());
         rules.push(json!({ "inbound": "chk-own-udp", "outbound": ExitKind::OwnUdp.tag() }));
+    }
+    if let Some(proxy) = o.proxy {
+        let p_port = o.proxy_check_port.unwrap_or_else(|| ExitKind::Proxy.check_port());
+        inbounds.push(mixed("chk-proxy", p_port));
+        let mut ob = proxy.to_outbound(ExitKind::Proxy.tag());
+        if let Some(name) = o
+            .bind_interface
+            .filter(|_| !proxy.is_loopback_or_local() && !via_tailscale(&proxy.host))
+        {
+            ob["bind_interface"] = json!(name);
+        }
+        if o.dns_in && proxy.host.ends_with(".ts.net") {
+            ob["domain_resolver"] = json!("ts-dns");
+        }
+        outbounds.push(ob);
+        group.push(ExitKind::Proxy.tag());
+        rules.push(json!({ "inbound": "chk-proxy", "outbound": ExitKind::Proxy.tag() }));
     }
 
     if group.is_empty() {
@@ -193,6 +310,7 @@ pub fn build(o: &Options) -> Value {
     let default_tag = match o.default_exit {
         Some(ExitKind::Own) if o.own.is_some() => ExitKind::Own.tag(),
         Some(ExitKind::OwnUdp) if o.own_udp.is_some() => ExitKind::OwnUdp.tag(),
+        Some(ExitKind::Proxy) if o.proxy.is_some() => ExitKind::Proxy.tag(),
         _ => group[0],
     };
 
@@ -208,6 +326,12 @@ pub fn build(o: &Options) -> Value {
     }
 
     rules.push(json!({
+        "domain_suffix": include_absolute_dns_names(
+            ANTIGRAVITY_DIRECT_GOOGLEAPIS.iter().copied().map(str::to_owned),
+        ),
+        "outbound": "direct",
+    }));
+    rules.push(json!({
         "inbound": "antigravity-client",
         "domain": antigravity_google_domains(),
         "domain_suffix": antigravity_google_suffixes(),
@@ -216,26 +340,67 @@ pub fn build(o: &Options) -> Value {
     rules.push(json!({ "inbound": "antigravity-client", "outbound": "direct" }));
     rules.push(json!({ "domain_suffix": ANTHROPIC, "outbound": "claude" }));
     rules.push(json!({ "domain_suffix": OPENAI, "outbound": "codex" }));
-    rules.push(json!({ "domain": ANTIGRAVITY_API, "domain_suffix": ANTIGRAVITY_SUFFIXES, "outbound": "antigravity" }));
+    let exact_hosts = include_absolute_dns_names(antigravity_exact_hosts().iter().cloned());
+    rules.push(json!({
+        "domain": exact_hosts,
+        "domain_suffix": include_absolute_dns_names(ANTIGRAVITY_SUFFIXES.iter().copied().map(str::to_owned)),
+        "outbound": "antigravity",
+    }));
     if !o.custom_domains.is_empty() {
         rules.push(json!({ "domain_suffix": o.custom_domains, "outbound": "custom" }));
     }
 
+    let (dns_val, resolver_tag, rule_sets) = if o.dns_in {
+        let ts_hosts: Vec<&str> = o
+            .own
+            .map(|l| l.host())
+            .into_iter()
+            .chain(o.own_udp.map(|u| u.host.as_str()))
+            .chain(o.proxy.map(|p| p.host.as_str()))
+            .filter(|h| h.ends_with(".ts.net"))
+            .collect();
+        let rule_sets: Vec<Value> = o
+            .ads
+            .map(|(path, _)| json!({ "type": "local", "tag": "ads", "format": "binary", "path": path }))
+            .into_iter()
+            .collect();
+        (
+            dns(
+                o.ads.map(|(_, allow)| allow),
+                o.custom_domains,
+                o.dns_redirect,
+                &exact_hosts,
+                o.dns_server,
+                o.dns_bootstrap,
+                &ts_hosts,
+            ),
+            "doh",
+            rule_sets,
+        )
+    } else {
+        (
+            json!({
+                "servers": [
+                    { "type": "local", "tag": "local" }
+                ],
+                "final": "local"
+            }),
+            "local",
+            Vec::new(),
+        )
+    };
+
     json!({
         "log": { "level": "info", "output": "logs/sing-box.log", "timestamp": true },
-        "dns": {
-            "servers": [
-                { "type": "local", "tag": "local" }
-            ],
-            "final": "local"
-        },
+        "dns": dns_val,
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
+            "rule_set": rule_sets,
             "rules": rules,
             "final": "direct",
             "find_process": true,
-            "default_domain_resolver": "local",
+            "default_domain_resolver": resolver_tag,
         },
         "experimental": {
             "clash_api": {
@@ -243,6 +408,75 @@ pub fn build(o: &Options) -> Value {
                 "secret": o.secret,
             }
         }
+    })
+}
+
+/// DNS: ИИ-домены -> LOCAL_IP (только A; на AAAA, HTTPS и прочее — пустой ответ, чтобы программа
+/// пошла на IPv4 и не получила ECH), остальное — DoH. Системный резолвер («local») при `dns_in`
+/// не используется: если DNS системы указывает на Hop, получилась бы петля.
+fn dns(
+    ads: Option<&[String]>,
+    custom_domains: &[String],
+    dns_redirect: bool,
+    exact_hosts: &[String],
+    dns_server: Option<&str>,
+    dns_bootstrap: Option<&str>,
+    ts_hosts: &[&str],
+) -> Value {
+    let mut rules = Vec::new();
+    if !ts_hosts.is_empty() {
+        rules.push(json!({ "domain": ts_hosts, "server": "ts-dns" }));
+    }
+    if dns_redirect {
+        rules.push(json!({
+            "domain_suffix": ANTIGRAVITY_DIRECT_GOOGLEAPIS,
+            "server": "doh",
+        }));
+        let ai: Vec<&str> = ANTHROPIC
+            .iter()
+            .chain(OPENAI)
+            .chain(ANTIGRAVITY_SUFFIXES)
+            .copied()
+            .chain(custom_domains.iter().map(String::as_str))
+            .collect();
+        rules.push(json!({
+            "domain": exact_hosts,
+            "domain_suffix": ai,
+            "query_type": "A",
+            "action": "predefined",
+            "answer": [format!("*. 30 IN A {LOCAL_IP}")]
+        }));
+        rules.push(json!({
+            "domain": exact_hosts,
+            "domain_suffix": ai,
+            "action": "predefined"
+        }));
+    }
+    if let Some(allow) = ads {
+        if !allow.is_empty() {
+            rules.push(json!({ "domain_suffix": allow, "server": "doh" }));
+        }
+        rules.push(json!({ "rule_set": "ads", "action": "predefined", "rcode": "NXDOMAIN" }));
+    }
+    let server = dns_server
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DOH_SERVER);
+    let boot = dns_bootstrap
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DOH_BOOT);
+    let mut servers = vec![
+        json!({ "type": "https", "tag": "doh", "server": server, "domain_resolver": "boot" }),
+        json!({ "type": "udp", "tag": "boot", "server": boot }),
+    ];
+    if !ts_hosts.is_empty() {
+        servers.push(json!({ "type": "udp", "tag": "ts-dns", "server": "100.100.100.100" }));
+    }
+    json!({
+        "servers": servers,
+        "rules": rules,
+        "final": "doh",
     })
 }
 
@@ -333,23 +567,36 @@ mod tests {
         v[key].as_array()?.iter().find(|x| x["tag"] == tag)
     }
 
-    #[test]
-    fn without_server_falls_back_to_direct() {
-        let c = build(&Options {
+    fn base_opts<'a>() -> Options<'a> {
+        Options {
             own: None,
             own_udp: None,
+            proxy: None,
+            proxy_check_port: None,
             default_exit: None,
             secret: "s",
             bind_interface: None,
             main_port: DEFAULT_MAIN_PORT,
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             custom_domains: &[],
-        });
+            ads: None,
+            dns_in: false,
+            dns_redirect: false,
+            dns_server: None,
+            dns_bootstrap: None,
+        }
+    }
+
+    #[test]
+    fn without_server_falls_back_to_direct() {
+        let c = build(&base_opts());
         assert_eq!(c["inbounds"].as_array().unwrap().len(), 2);
         let sel = find(&c, "outbounds", "claude").unwrap();
         assert_eq!(sel["outbounds"], json!(["direct"]));
         assert_eq!(sel["default"], "direct");
         assert_eq!(c["route"]["default_domain_resolver"], "local");
+        assert_eq!(c["dns"]["final"], "local");
+        assert!(find(&c, "inbounds", "dns-in").is_none());
     }
 
     #[test]
@@ -364,11 +611,11 @@ mod tests {
             own: Some(&l),
             own_udp: Some(&u),
             default_exit: Some(ExitKind::Own),
-            secret: "s",
             bind_interface: Some("Wi-Fi"),
             main_port: 1500,
             antigravity_port: 1514,
             custom_domains: &custom,
+            ..base_opts()
         });
         assert_eq!(find(&c, "inbounds", "main").unwrap()["listen_port"], 1500);
         assert_eq!(find(&c, "inbounds", "antigravity-client").unwrap()["listen_port"], 1514);
@@ -381,6 +628,21 @@ mod tests {
         let rules = c["route"]["rules"].as_array().unwrap();
         assert_eq!(rules.last().unwrap()["domain_suffix"], json!(["cursor.sh", "copilot.github.com"]));
         assert_eq!(rules.last().unwrap()["outbound"], "custom");
+        // Общий вход должен маршрутизировать accounts.google.com и пр. через antigravity.
+        let ag_rule = rules
+            .iter()
+            .find(|r| r.get("inbound").is_none() && r["outbound"] == "antigravity")
+            .unwrap();
+        let exact = ag_rule["domain"].as_array().unwrap();
+        for host in [
+            "oauth2.googleapis.com",
+            "accounts.google.com.",
+            "accounts.google.co.uk.",
+            "myaccount.google.com",
+        ] {
+            assert!(exact.contains(&json!(host)), "{host}");
+        }
+        assert!(!exact.contains(&json!("mail.google.com")));
     }
 
     #[test]
@@ -391,13 +653,9 @@ mod tests {
         .unwrap();
         let c = build(&Options {
             own: Some(&l),
-            own_udp: None,
             default_exit: Some(ExitKind::Own),
-            secret: "s",
             bind_interface: Some("Wi-Fi"),
-            main_port: DEFAULT_MAIN_PORT,
-            antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
-            custom_domains: &[],
+            ..base_opts()
         });
         assert!(find(&c, "outbounds", "own").unwrap().get("bind_interface").is_none());
         assert!(via_tailscale("node.example.ts.net"));
@@ -406,17 +664,92 @@ mod tests {
     }
 
     #[test]
-    fn build_for_paths_uses_custom_logs_dir() {
-        let opts = Options {
-            own: None,
-            own_udp: None,
-            default_exit: None,
-            secret: "s",
-            bind_interface: None,
-            main_port: DEFAULT_MAIN_PORT,
-            antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
-            custom_domains: &[],
+    fn dns_in_ads_and_custom_doh() {
+        let allow = vec!["metrika.yandex.ru".to_string()];
+        let custom = vec!["cursor.sh".to_string()];
+        let c = build(&Options {
+            dns_in: true,
+            dns_redirect: true,
+            ads: Some(("C:/x/ads.srs", &allow)),
+            custom_domains: &custom,
+            dns_server: Some("dns.google/dns-query"),
+            dns_bootstrap: Some("8.8.8.8"),
+            ..base_opts()
+        });
+        assert_eq!(find(&c, "inbounds", "dns-in").unwrap()["listen"], LOCAL_IP);
+        assert_eq!(find(&c, "inbounds", "dns-in").unwrap()["listen_port"], 53);
+        assert_eq!(c["route"]["rules"][1]["action"], "hijack-dns");
+        assert_eq!(c["route"]["default_domain_resolver"], "doh");
+        assert_eq!(c["dns"]["final"], "doh");
+        assert_eq!(c["dns"]["servers"][0]["server"], "dns.google/dns-query");
+        assert_eq!(c["dns"]["servers"][1]["server"], "8.8.8.8");
+        assert_eq!(c["route"]["rule_set"][0]["path"], "C:/x/ads.srs");
+
+        let dr = c["dns"]["rules"].as_array().unwrap();
+        assert_eq!(dr.len(), 5);
+        assert_eq!(dr[0]["server"], "doh");
+        assert!(dr[0]["domain_suffix"].as_array().unwrap().contains(&json!("drive.googleapis.com")));
+        assert_eq!(dr[1]["answer"], json!(["*. 30 IN A 127.0.0.2"]));
+        assert!(dr[2]["domain_suffix"].as_array().unwrap().contains(&json!("chatgpt.com")));
+        assert!(dr[2]["domain_suffix"].as_array().unwrap().contains(&json!("cursor.sh")));
+        assert_eq!(dr[3]["domain_suffix"], json!(["metrika.yandex.ru"]));
+        assert_eq!(dr[4]["rcode"], "NXDOMAIN");
+
+        // При dns_redirect = false подмена выключена, а антиреклама и дефолтный DoH работают.
+        let c_no_redir = build(&Options {
+            dns_in: true,
+            dns_redirect: false,
+            ads: Some(("C:/x/ads.srs", &allow)),
+            ..base_opts()
+        });
+        assert_eq!(c_no_redir["dns"]["servers"][0]["server"], DOH_SERVER);
+        assert_eq!(c_no_redir["dns"]["servers"][1]["server"], DOH_BOOT);
+        let dr2 = c_no_redir["dns"]["rules"].as_array().unwrap();
+        assert_eq!(dr2.len(), 2);
+        assert_eq!(dr2[1]["rcode"], "NXDOMAIN");
+
+        // Пустой allow не создаёт лишнее правило allow.
+        let empty_allow: Vec<String> = Vec::new();
+        let c_empty_allow = build(&Options {
+            dns_in: true,
+            dns_redirect: false,
+            ads: Some(("C:/x/ads.srs", &empty_allow)),
+            ..base_opts()
+        });
+        let dr3 = c_empty_allow["dns"]["rules"].as_array().unwrap();
+        assert_eq!(dr3.len(), 1);
+        assert_eq!(dr3[0]["rcode"], "NXDOMAIN");
+    }
+
+    #[test]
+    fn antigravity_google_route_covers_client_services() {
+        let domains = antigravity_google_domains();
+        let suffixes = antigravity_google_suffixes();
+        let matches_google = |host: &str| {
+            domains.iter().any(|domain| domain == host)
+                || suffixes.iter().map(String::as_str).any(|suffix| {
+                    host == suffix || host.strip_suffix(suffix).is_some_and(|p| p.ends_with('.'))
+                })
         };
+        for host in [
+            "www.gstatic.com",
+            "accounts.google.com",
+            "accounts.blogger.com.",
+            "auth.cloud.google",
+            "oauth2.googleapis.com",
+            "www.google.co.uk",
+            "www.youtube.com",
+        ] {
+            assert!(matches_google(host), "{host}");
+        }
+        for host in ["notgstatic.com", "www.blogger.com", "api.openai.com", "localhost"] {
+            assert!(!matches_google(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn build_for_paths_uses_custom_logs_dir() {
+        let opts = base_opts();
         let std_paths = CorePaths::from_home("hop-data");
         let std_cfg = build_for_paths(&opts, &std_paths).unwrap();
         assert_eq!(std_cfg["log"]["output"], "logs/sing-box.log");
@@ -425,5 +758,41 @@ mod tests {
         let custom_cfg = build_for_paths(&opts, &custom_paths).unwrap();
         let expected = std::path::absolute(custom_paths.sing_box_log()).unwrap();
         assert_eq!(custom_cfg["log"]["output"], expected.to_string_lossy().as_ref());
+    }
+
+    #[test]
+    fn proxy_outbound_respects_local_bind_and_https_sni() {
+        let local_https = ProxyLink::parse("https://localhost:8443#LocalProxy").unwrap();
+        let c_local = build(&Options {
+            proxy: Some(&local_https),
+            proxy_check_port: Some(1499),
+            default_exit: Some(ExitKind::Proxy),
+            bind_interface: Some("Wi-Fi"),
+            ..base_opts()
+        });
+        assert_eq!(find(&c_local, "inbounds", "chk-proxy").unwrap()["listen_port"], 1499);
+        let ob_local = find(&c_local, "outbounds", "proxy").unwrap();
+        assert_eq!(ob_local["type"], "http");
+        assert_eq!(ob_local["server"], "127.0.0.1");
+        assert_eq!(ob_local["tls"]["enabled"], true);
+        assert_eq!(ob_local["tls"]["server_name"], "localhost");
+        assert!(ob_local.get("bind_interface").is_none());
+        let sel = find(&c_local, "outbounds", "claude").unwrap();
+        assert_eq!(sel["outbounds"], json!(["proxy"]));
+        assert_eq!(sel["default"], "proxy");
+
+        let remote_socks = ProxyLink::parse("socks5://user:pass@proxy.example.com:10808").unwrap();
+        let c_remote = build(&Options {
+            proxy: Some(&remote_socks),
+            bind_interface: Some("Wi-Fi"),
+            ..base_opts()
+        });
+        assert_eq!(
+            find(&c_remote, "inbounds", "chk-proxy").unwrap()["listen_port"],
+            ExitKind::Proxy.check_port()
+        );
+        let ob_remote = find(&c_remote, "outbounds", "proxy").unwrap();
+        assert_eq!(ob_remote["type"], "socks");
+        assert_eq!(ob_remote["bind_interface"], "Wi-Fi");
     }
 }

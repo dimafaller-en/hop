@@ -30,7 +30,7 @@ jobs:
         run: cargo test --workspace --locked
 
   hop-core-unix:
-    name: Unix (hop-core tests)
+    name: Unix (hop-core & hop-linux tests)
     runs-on: ubuntu-latest
     env:
       SING_BOX_VERSION: "1.14.4"
@@ -66,6 +66,15 @@ jobs:
           HOP_REQUIRE_SING_BOX: "1"
         run: cargo test -p hop-core --locked
 
+      - name: Check hop-linux
+        run: cargo check -p hop-linux --locked
+
+      - name: Run hop-linux tests
+        env:
+          HOP_HOME: ${{ runner.temp }}/sing-box
+          HOP_REQUIRE_SING_BOX: "1"
+        run: cargo test -p hop-linux --locked
+
   unix-scripts:
     name: Unix scripts (bash syntax)
     runs-on: ubuntu-latest
@@ -77,3 +86,5 @@ jobs:
         run: |
           bash -n scripts/hop-unix.sh
           bash -n scripts/setup-vps.sh
+          bash -n platforms/linux/packaging/install.sh
+          bash -n platforms/linux/packaging/build-deb.sh

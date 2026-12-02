@@ -1,24 +1,29 @@
 //! Фасад ядра: управление серверами, настройками, PAC и процессами.
 
 use std::fs;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Result, bail};
 
+use crate::ads::{self, AdsHandle};
 use crate::applog::{self, log};
 use crate::checker::{self, Msg};
 use crate::diag;
 use crate::hy2::{self, Hy2Link};
 use crate::pac::{self, PacServer};
 use crate::paths::CorePaths;
+use crate::profile::{HopProfile, ImportOutcome};
+use crate::proxy_link::{DetectedProxy, ProxyLink};
 use crate::settings::{
     CheckTargets, DomainPresets, ExitSetting, OwnServer, Servers, Settings,
-    ensure_private_hop_dir, validate_ports,
+    ensure_private_hop_dir, normalize_domains, validate_ports,
 };
-use crate::singbox_config::{self, Options, PORT_CLASH};
+use crate::singbox_config::{self, LOCAL_IP, Options, PORT_CLASH};
+use crate::sni::{self, SniServer};
 use crate::state::{Event, ExitKind, Notice, Snapshot, State};
 use crate::trojan::TcpLink;
 use crate::updater;
@@ -40,11 +45,13 @@ pub trait Platform: Send + Sync + 'static {
         format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
     }
     fn physical_default_interface(&self) -> Option<String> { None }
+    fn network_signature(&self) -> Option<String> { self.physical_default_interface() }
     fn supports_sysproxy(&self) -> bool { false }
     fn sysproxy_is_applied(&self) -> bool { false }
     fn sysproxy_apply(&self, _paths: &CorePaths) -> Result<()> { Ok(()) }
     fn sysproxy_restore(&self, _paths: &CorePaths, _main_port: u16) -> Result<()> { Ok(()) }
     fn needs_pac_server(&self) -> bool { true }
+    fn supports_dns_sni(&self) -> bool { false }
     fn start_supervisor(
         &self,
         paths: CorePaths,
@@ -60,8 +67,10 @@ pub trait Platform: Send + Sync + 'static {
 pub struct UserConfig {
     pub own_link: String,
     pub udp_link: String,
+    pub proxy_link: String,
     pub presets: DomainPresets,
     pub custom_domains: Vec<String>,
+    pub ads_allow: Vec<String>,
     pub check_targets: CheckTargets,
     pub main_port: u16,
     pub antigravity_port: u16,
@@ -85,14 +94,28 @@ pub struct Shared {
     pub unconfirmed: AtomicBool,
     /// Физический адаптер, с которым сгенерирован текущий конфиг.
     pub bound_iface: Mutex<Option<String>>,
+    /// Сигнатура активной сети (для отслеживания смены подсети/маршрута).
+    pub bound_net_sig: Mutex<Option<String>>,
+    /// Локальный порт проверки внешнего прокси (`chk-proxy`).
+    pub proxy_check_port: AtomicU16,
     /// PAC-сервер поднялся.
     pub pac_up: AtomicBool,
     /// Актуальное содержимое /proxy.pac.
     pub pac_body: Arc<Mutex<String>>,
+    /// Локальный DNS-сервер (127.0.0.2:53) включён в конфиге.
+    pub dns_in_up: AtomicBool,
+    /// SNI-пересыльщик (127.0.0.2:443) запущен.
+    pub sni_up: AtomicBool,
+    /// Актуальный список доменов для SNI-пересыльщика.
+    pub custom_domains: Arc<Mutex<Vec<String>>>,
+    /// Актуальный основной порт для SNI-пересыльщика.
+    pub sni_main_port: Arc<AtomicU16>,
     /// Контроллер процесса sing-box (ставится после старта supervisor).
     pub supervisor: OnceLock<Arc<dyn SingBoxController>>,
     /// Монотонный номер конфигурации: проверки со старым номером отбрасываются.
     pub config_gen: AtomicU64,
+    /// Монотонный номер смены сети/пробуждения: отбрасывает устаревшие пробы.
+    pub net_gen: AtomicU64,
 }
 
 pub(crate) fn can_use_sysproxy(shared: &Shared) -> bool {
@@ -112,9 +135,11 @@ pub struct Core {
     shared: Arc<Shared>,
     supervisor: Arc<dyn SingBoxController>,
     pac: Mutex<Option<PacServer>>,
+    sni: Mutex<Option<SniServer>>,
     tx: Sender<Msg>,
     checker: Mutex<Option<JoinHandle<()>>>,
     updater: Mutex<Option<updater::UpdaterHandle>>,
+    ads: Mutex<Option<AdsHandle>>,
 }
 
 pub(crate) fn parse_stored(servers: &Servers) -> Option<TcpLink> {
@@ -137,22 +162,118 @@ pub(crate) fn parse_stored_udp(servers: &Servers) -> Option<Hy2Link> {
     })
 }
 
+pub(crate) fn parse_stored_proxy(servers: &Servers) -> Option<ProxyLink> {
+    servers.proxy.as_ref().and_then(|s| match ProxyLink::parse(&s.link) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            log(format!("сохранённый прокси не разобран: {e}"));
+            None
+        }
+    })
+}
+
 fn stored_name(s: &Option<OwnServer>, fallback: String) -> String {
     s.as_ref().map(|s| s.name.clone()).unwrap_or(fallback)
 }
 
-fn pick_default_exit(setting: ExitSetting, has_own: bool, has_udp: bool) -> Option<ExitKind> {
+fn pick_default_exit(
+    setting: ExitSetting,
+    has_own: bool,
+    has_udp: bool,
+    has_proxy: bool,
+) -> Option<ExitKind> {
     match setting {
         ExitSetting::Own if has_own => Some(ExitKind::Own),
         ExitSetting::OwnUdp if has_udp => Some(ExitKind::OwnUdp),
+        ExitSetting::Proxy if has_proxy => Some(ExitKind::Proxy),
         _ if has_udp => Some(ExitKind::OwnUdp),
         _ if has_own => Some(ExitKind::Own),
+        _ if has_proxy => Some(ExitKind::Proxy),
         _ => None,
     }
 }
 
+fn pick_proxy_check_port() -> u16 {
+    let preferred = ExitKind::Proxy.check_port();
+    if TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+        return preferred;
+    }
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0))
+        && let Ok(addr) = listener.local_addr()
+    {
+        let port = addr.port();
+        log(format!(
+            "порт проверки прокси {preferred} занят, использую свободный {port}"
+        ));
+        return port;
+    }
+    preferred
+}
+
 fn supervisor_ports(main_port: u16, antigravity_port: u16) -> Vec<u16> {
     vec![main_port, antigravity_port, PORT_CLASH]
+}
+
+fn probe_dns_port() -> bool {
+    let udp_ok = UdpSocket::bind((LOCAL_IP, 53)).is_ok();
+    let tcp_ok = TcpListener::bind((LOCAL_IP, 53)).is_ok();
+    if !(udp_ok && tcp_ok) {
+        log(format!(
+            "подмена DNS: {LOCAL_IP}:53 занят или недоступен (udp={udp_ok}, tcp={tcp_ok})"
+        ));
+        false
+    } else {
+        true
+    }
+}
+
+/// Пересобрать и применить `sing-box.json` по текущим `settings`/`servers`. Вызывать под `server_lock`.
+pub(crate) fn apply_config_locked(shared: &Shared) -> Result<()> {
+    let servers = shared.servers.lock().unwrap().clone();
+    let own = parse_stored(&servers);
+    let udp = parse_stored_udp(&servers);
+    let proxy = parse_stored_proxy(&servers);
+    if own.is_none() && udp.is_none() && proxy.is_none() {
+        return Ok(());
+    }
+    let iface = shared.bound_iface.lock().unwrap().clone();
+    let snap = shared.state.snapshot();
+    let st = shared.settings.lock().unwrap().clone();
+    let domains = st.effective_domains();
+    let dns_in = shared.dns_in_up.load(Ordering::SeqCst);
+    let dns_redirect = dns_in && shared.sni_up.load(Ordering::SeqCst);
+    let ads = if dns_in {
+        ads::current(&shared.paths, &st)
+    } else {
+        None
+    };
+    let proxy_chk_port = shared.proxy_check_port.load(Ordering::SeqCst);
+    let cfg = singbox_config::build_for_paths(
+        &Options {
+            own: own.as_ref(),
+            own_udp: udp.as_ref(),
+            proxy: proxy.as_ref(),
+            proxy_check_port: Some(proxy_chk_port),
+            default_exit: snap.current,
+            secret: &shared.secret,
+            bind_interface: iface.as_deref(),
+            main_port: st.main_port,
+            antigravity_port: st.antigravity_port,
+            custom_domains: &domains,
+            ads: ads.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
+            dns_in,
+            dns_redirect,
+            dns_server: st.dns_server.as_deref(),
+            dns_bootstrap: st.dns_bootstrap.as_deref(),
+        },
+        &shared.paths,
+    )?;
+    singbox_config::write_and_check(&shared.paths, &cfg)?;
+    shared.config_gen.fetch_add(1, Ordering::SeqCst);
+    if let Some(sup) = shared.supervisor.get() {
+        sup.restart();
+    }
+    Ok(())
 }
 
 impl Core {
@@ -182,39 +303,77 @@ impl Core {
         let own_udp_name = own_udp
             .as_ref()
             .map(|l| stored_name(&servers.own_udp, l.display_name()));
-        let has_any = own.is_some() || own_udp.is_some();
-        let default_exit = pick_default_exit(settings.exit, own.is_some(), own_udp.is_some());
+        let proxy = parse_stored_proxy(&servers);
+        let proxy_name = proxy
+            .as_ref()
+            .map(|p| stored_name(&servers.proxy, p.display_name()));
+        let has_any = own.is_some() || own_udp.is_some() || proxy.is_some();
+        let default_exit = pick_default_exit(
+            settings.exit,
+            own.is_some(),
+            own_udp.is_some(),
+            proxy.is_some(),
+        );
 
         let secret = singbox_config::random_secret();
-        let state = Arc::new(State::new(Snapshot::new(
-            settings.exit,
-            settings.check_targets,
-            own_name,
-            own_udp_name,
-        )));
+        let state = Arc::new(State::new(
+            Snapshot::new(
+                settings.exit,
+                settings.check_targets,
+                own_name,
+                own_udp_name,
+            )
+            .with_proxy_name(proxy_name),
+        ));
         state.update(|s| s.current = default_exit);
 
-        let iface = if has_any {
+        let (iface, net_sig) = if has_any {
             let i = platform.physical_default_interface();
             log_iface(&i);
-            i
+            let sig = platform.network_signature();
+            (i, sig)
+        } else {
+            (None, None)
+        };
+        let proxy_chk_port = pick_proxy_check_port();
+
+        let domains = settings.effective_domains();
+        let custom_domains = Arc::new(Mutex::new(domains.clone()));
+        let sni_main_port = Arc::new(AtomicU16::new(settings.main_port));
+        let (dns_in_up, sni_srv, sni_up) = if platform.supports_dns_sni() {
+            let dns_ok = probe_dns_port();
+            let srv = sni::start(sni_main_port.clone(), custom_domains.clone());
+            let sni_ok = srv.is_some();
+            (dns_ok, srv, sni_ok)
+        } else {
+            (false, None, false)
+        };
+        let dns_redirect = dns_in_up && sni_up;
+        let ads_opt = if dns_in_up {
+            ads::current(&paths, &settings)
         } else {
             None
         };
 
-        let domains = settings.effective_domains();
         let mut blocked = !has_any;
         if has_any {
             let cfg_res = singbox_config::build_for_paths(
                 &Options {
                     own: own.as_ref(),
                     own_udp: own_udp.as_ref(),
+                    proxy: proxy.as_ref(),
+                    proxy_check_port: Some(proxy_chk_port),
                     default_exit,
                     secret: &secret,
                     bind_interface: iface.as_deref(),
                     main_port: settings.main_port,
                     antigravity_port: settings.antigravity_port,
                     custom_domains: &domains,
+                    ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
+                    dns_in: dns_in_up,
+                    dns_redirect,
+                    dns_server: settings.dns_server.as_deref(),
+                    dns_bootstrap: settings.dns_bootstrap.as_deref(),
                 },
                 &paths,
             )
@@ -229,7 +388,11 @@ impl Core {
             log("серверы ещё не добавлены — жду настройки пользователя");
         }
 
-        let pac_body = Arc::new(Mutex::new(pac::pac_text(settings.main_port, &domains)));
+        let pac_body = Arc::new(Mutex::new(pac::pac_text(
+            settings.main_port,
+            settings.antigravity_port,
+            &domains,
+        )));
         let ports = supervisor_ports(settings.main_port, settings.antigravity_port);
         let shared = Arc::new(Shared {
             paths: paths.clone(),
@@ -243,10 +406,17 @@ impl Core {
             sysproxy_lock: Mutex::new(()),
             unconfirmed: AtomicBool::new(false),
             bound_iface: Mutex::new(iface),
+            bound_net_sig: Mutex::new(net_sig),
+            proxy_check_port: AtomicU16::new(proxy_chk_port),
             pac_up: AtomicBool::new(false),
             pac_body: pac_body.clone(),
+            dns_in_up: AtomicBool::new(dns_in_up),
+            sni_up: AtomicBool::new(sni_up),
+            custom_domains,
+            sni_main_port,
             supervisor: OnceLock::new(),
             config_gen: AtomicU64::new(1),
+            net_gen: AtomicU64::new(1),
         });
 
         let pac = if platform.needs_pac_server() {
@@ -273,6 +443,10 @@ impl Core {
             Err(e) => {
                 let _ = tx.send(Msg::Stop);
                 let _ = handle.join();
+                if let Some(s) = sni_srv {
+                    s.stop();
+                }
+                shared.sni_up.store(false, Ordering::SeqCst);
                 if let Some(p) = pac {
                     p.stop();
                 }
@@ -282,13 +456,16 @@ impl Core {
         };
         let _ = shared.supervisor.set(supervisor.clone());
         let updater_handle = updater::spawn(shared.clone());
+        let ads_handle = ads::spawn(shared.clone());
         Ok(Core {
             shared,
             supervisor,
             pac: Mutex::new(pac),
+            sni: Mutex::new(sni_srv),
             tx,
             checker: Mutex::new(Some(handle)),
             updater: Mutex::new(Some(updater_handle)),
+            ads: Mutex::new(Some(ads_handle)),
         })
     }
 
@@ -315,8 +492,10 @@ impl Core {
         UserConfig {
             own_link: srv.own.map(|s| s.link).unwrap_or_default(),
             udp_link: srv.own_udp.map(|s| s.link).unwrap_or_default(),
+            proxy_link: srv.proxy.map(|s| s.link).unwrap_or_default(),
             presets: st.presets,
             custom_domains: st.custom_domains,
+            ads_allow: st.ads_allow,
             check_targets: st.check_targets,
             main_port: st.main_port,
             antigravity_port: st.antigravity_port,
@@ -330,9 +509,11 @@ impl Core {
         if !input.check_targets.any() {
             bail!("Выберите хотя бы один сервис для проверки (Anthropic, OpenAI или Antigravity)");
         }
+        let normalized_ads_allow = normalize_domains(&input.ads_allow)?;
 
         let own_trimmed = input.own_link.trim();
         let udp_trimmed = input.udp_link.trim();
+        let proxy_trimmed = input.proxy_link.trim();
         let own_parsed = if own_trimmed.is_empty() {
             None
         } else {
@@ -342,6 +523,19 @@ impl Core {
             None
         } else {
             Some(hy2::parse(udp_trimmed)?)
+        };
+        let proxy_chk_port = self.shared.proxy_check_port.load(Ordering::SeqCst);
+        let proxy_parsed = if proxy_trimmed.is_empty() {
+            None
+        } else {
+            let p = ProxyLink::parse_and_probe(proxy_trimmed)?;
+            if p.conflicts_with_hop_ports(input.main_port, input.antigravity_port, &[proxy_chk_port]) {
+                bail!(
+                    "Внешний прокси не может указывать на локальный порт Hop ({})",
+                    p.port
+                );
+            }
+            Some(p)
         };
 
         let old_servers = self.shared.servers.lock().unwrap().clone();
@@ -369,11 +563,22 @@ impl Core {
                     .unwrap_or_else(|| p.display_name());
                 OwnServer { link: udp_trimmed.to_string(), name }
             }),
+            proxy: proxy_parsed.as_ref().map(|p| {
+                let norm = p.normalized_link();
+                let name = old_servers
+                    .proxy
+                    .as_ref()
+                    .filter(|old| old.link.trim() == proxy_trimmed || old.link.trim() == norm)
+                    .map(|old| old.name.clone())
+                    .unwrap_or_else(|| p.display_name());
+                OwnServer { link: norm, name }
+            }),
         };
 
         let next_exit = match cur_exit {
             ExitSetting::Own if own_parsed.is_none() => ExitSetting::Auto,
             ExitSetting::OwnUdp if udp_parsed.is_none() => ExitSetting::Auto,
+            ExitSetting::Proxy if proxy_parsed.is_none() => ExitSetting::Auto,
             other => other,
         };
 
@@ -393,13 +598,21 @@ impl Core {
                 st.antigravity_port = input.antigravity_port;
                 st.presets = input.presets;
                 st.custom_domains = input.custom_domains;
+                st.ads_allow = normalized_ads_allow;
                 st.check_targets = input.check_targets;
                 st.exit = ExitSetting::Auto;
                 st.save(&self.shared.paths.settings())?;
             }
             *self.shared.servers.lock().unwrap() = new_servers;
-            *self.shared.pac_body.lock().unwrap() =
-                pac::pac_text(input.main_port, &effective_domains);
+            *self.shared.custom_domains.lock().unwrap() = effective_domains.clone();
+            self.shared
+                .sni_main_port
+                .store(input.main_port, Ordering::SeqCst);
+            *self.shared.pac_body.lock().unwrap() = pac::pac_text(
+                input.main_port,
+                input.antigravity_port,
+                &effective_domains,
+            );
             self.supervisor
                 .set_ports(supervisor_ports(input.main_port, input.antigravity_port));
             self.supervisor.pause();
@@ -423,8 +636,10 @@ impl Core {
                 s.targets = input.check_targets;
                 s.own_name = None;
                 s.own_udp_name = None;
+                s.proxy_name = None;
                 s.own_check = None;
                 s.own_udp_check = None;
+                s.proxy_check = None;
                 s.checked_at = None;
                 s.current = None;
                 s.config_error = None;
@@ -434,18 +649,43 @@ impl Core {
             return Ok(());
         }
 
-        let default_exit = pick_default_exit(next_exit, own_parsed.is_some(), udp_parsed.is_some());
+        let default_exit = pick_default_exit(
+            next_exit,
+            own_parsed.is_some(),
+            udp_parsed.is_some(),
+            proxy_parsed.is_some(),
+        );
         let iface = self.shared.platform.physical_default_interface();
+        let net_sig = self.shared.platform.network_signature();
+        let (ads_opt, dns_in, dns_redirect, dns_server, dns_bootstrap) = {
+            let mut st = self.shared.settings.lock().unwrap().clone();
+            st.ads_allow = normalized_ads_allow.clone();
+            let dns_in = self.shared.dns_in_up.load(Ordering::SeqCst);
+            let dns_redirect = dns_in && self.shared.sni_up.load(Ordering::SeqCst);
+            let ads = if dns_in {
+                ads::current(&self.shared.paths, &st)
+            } else {
+                None
+            };
+            (ads, dns_in, dns_redirect, st.dns_server, st.dns_bootstrap)
+        };
         let cfg = singbox_config::build_for_paths(
             &Options {
                 own: own_parsed.as_ref(),
                 own_udp: udp_parsed.as_ref(),
+                proxy: proxy_parsed.as_ref(),
+                proxy_check_port: Some(proxy_chk_port),
                 default_exit,
                 secret: &self.shared.secret,
                 bind_interface: iface.as_deref(),
                 main_port: input.main_port,
                 antigravity_port: input.antigravity_port,
                 custom_domains: &effective_domains,
+                ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
+                dns_in,
+                dns_redirect,
+                dns_server: dns_server.as_deref(),
+                dns_bootstrap: dns_bootstrap.as_deref(),
             },
             &self.shared.paths,
         )?;
@@ -475,6 +715,7 @@ impl Core {
             st.antigravity_port = input.antigravity_port;
             st.presets = input.presets;
             st.custom_domains = input.custom_domains;
+            st.ads_allow = normalized_ads_allow;
             st.check_targets = input.check_targets;
             if next_exit != cur_exit && st.exit == cur_exit {
                 st.exit = next_exit;
@@ -490,8 +731,15 @@ impl Core {
 
         self.shared.config_gen.fetch_add(1, Ordering::SeqCst);
         *self.shared.servers.lock().unwrap() = new_servers.clone();
-        *self.shared.pac_body.lock().unwrap() =
-            pac::pac_text(input.main_port, &effective_domains);
+        *self.shared.custom_domains.lock().unwrap() = effective_domains.clone();
+        self.shared
+            .sni_main_port
+            .store(input.main_port, Ordering::SeqCst);
+        *self.shared.pac_body.lock().unwrap() = pac::pac_text(
+            input.main_port,
+            input.antigravity_port,
+            &effective_domains,
+        );
         {
             let mut cur = self.shared.bound_iface.lock().unwrap();
             if *cur != iface {
@@ -499,19 +747,23 @@ impl Core {
             }
             *cur = iface;
         }
+        *self.shared.bound_net_sig.lock().unwrap() = net_sig;
         self.supervisor
             .set_ports(supervisor_ports(input.main_port, input.antigravity_port));
         self.supervisor.restart();
 
         let own_name = new_servers.own.map(|s| s.name);
         let udp_name = new_servers.own_udp.map(|s| s.name);
+        let proxy_name = new_servers.proxy.map(|s| s.name);
         self.shared.state.update(|s| {
             s.setting = saved_exit;
             s.targets = input.check_targets;
             s.own_name = own_name;
             s.own_udp_name = udp_name;
+            s.proxy_name = proxy_name;
             s.own_check = None;
             s.own_udp_check = None;
+            s.proxy_check = None;
             s.current = default_exit;
             s.config_error = None;
         });
@@ -525,17 +777,115 @@ impl Core {
         Ok(())
     }
 
-    /// «Выход»: Авто / TCP / UDP.
+    /// Сформировать профиль `.hop` из текущих настроек (и серверов, если `include_servers == true`).
+    pub fn export_profile(&self, include_servers: bool) -> HopProfile {
+        let st = self.shared.settings.lock().unwrap().clone();
+        let srv = if include_servers {
+            Some(self.shared.servers.lock().unwrap().clone())
+        } else {
+            None
+        };
+        HopProfile::new(st, srv)
+    }
+
+    /// Экспортировать настройки (и при необходимости серверы) в файл `.hop`.
+    pub fn export_profile_to(&self, path: &std::path::Path, include_servers: bool) -> Result<()> {
+        let profile = self.export_profile(include_servers);
+        profile.write_to_file(path)?;
+        log(format!(
+            "профиль экспортирован в {} (серверы: {})",
+            path.display(),
+            if include_servers { "да" } else { "нет" }
+        ));
+        Ok(())
+    }
+
+    /// Импортировать профиль `.hop` из строки JSON и применить настройки.
+    pub fn import_profile_str(&self, raw: &str) -> Result<ImportOutcome> {
+        let profile = HopProfile::from_json_str(raw)?;
+        let current = self.current_config();
+        let servers_imported = profile.servers.is_some();
+        let (own_link, udp_link, proxy_link) = match &profile.servers {
+            Some(s) => (
+                s.own.as_ref().map(|x| x.link.clone()).unwrap_or_default(),
+                s.own_udp
+                    .as_ref()
+                    .map(|x| x.link.clone())
+                    .unwrap_or_default(),
+                s.proxy.as_ref().map(|x| x.link.clone()).unwrap_or_default(),
+            ),
+            None => (current.own_link, current.udp_link, current.proxy_link),
+        };
+        let has_any_server =
+            !own_link.trim().is_empty() || !udp_link.trim().is_empty() || !proxy_link.trim().is_empty();
+
+        {
+            let mut st = self.shared.settings.lock().unwrap();
+            st.dns_server = profile.settings.dns_server.clone();
+            st.dns_bootstrap = profile.settings.dns_bootstrap.clone();
+            if profile.settings.check_interval_sec > 0 {
+                st.check_interval_sec = profile.settings.check_interval_sec;
+            }
+            st.save(&self.shared.paths.settings())?;
+        }
+
+        let cfg = UserConfig {
+            own_link,
+            udp_link,
+            proxy_link,
+            presets: profile.settings.presets,
+            custom_domains: profile.settings.custom_domains,
+            ads_allow: profile.settings.ads_allow,
+            check_targets: profile.settings.check_targets,
+            main_port: profile.settings.main_port,
+            antigravity_port: profile.settings.antigravity_port,
+        };
+        self.save_config(cfg)?;
+
+        if profile.settings.ads_block != self.ads_block_enabled() {
+            let _ = self.set_ads_block(profile.settings.ads_block);
+        }
+        if self.shared.platform.supports_sysproxy()
+            && profile.settings.system_proxy != self.system_proxy_enabled()
+        {
+            let _ = self.set_system_proxy(profile.settings.system_proxy);
+        }
+        if has_any_server {
+            let _ = self.set_exit(profile.settings.exit);
+        }
+
+        Ok(ImportOutcome {
+            servers_imported,
+            has_any_server,
+        })
+    }
+
+    /// Импортировать профиль `.hop` из файла.
+    pub fn import_profile_from(&self, path: &std::path::Path) -> Result<ImportOutcome> {
+        let profile = HopProfile::read_from_file(path)?;
+        let json = profile.to_json_pretty()?;
+        let outcome = self.import_profile_str(&json)?;
+        log(format!(
+            "профиль импортирован из {} (серверы: {})",
+            path.display(),
+            if outcome.servers_imported { "да" } else { "нет" }
+        ));
+        Ok(outcome)
+    }
+
+    /// «Выход»: Авто / TCP / UDP / Прокси.
     pub fn set_exit(&self, setting: ExitSetting) -> Result<()> {
         let _serial = self.shared.server_lock.lock().unwrap();
         let snap = self.shared.state.snapshot();
-        let (has_own, has_udp) = (snap.has_own(), snap.has_own_udp());
+        let (has_own, has_udp, has_proxy) = (snap.has_own(), snap.has_own_udp(), snap.has_proxy());
         let target = match setting {
             ExitSetting::Own if !has_own => bail!("TCP-сервер не задан"),
             ExitSetting::Own => Some(ExitKind::Own),
             ExitSetting::OwnUdp if !has_udp => bail!("UDP-сервер не задан"),
             ExitSetting::OwnUdp => Some(ExitKind::OwnUdp),
-            ExitSetting::Auto => pick_default_exit(ExitSetting::Auto, has_own, has_udp),
+            ExitSetting::Proxy if !has_proxy => bail!("Сторонний прокси не задан"),
+            ExitSetting::Proxy => Some(ExitKind::Proxy),
+            ExitSetting::Auto => pick_default_exit(ExitSetting::Auto, has_own, has_udp, has_proxy),
         };
         {
             let mut st = self.shared.settings.lock().unwrap();
@@ -562,6 +912,35 @@ impl Core {
         let _ = self.tx.send(Msg::CheckNow);
     }
 
+    /// Уведомить ядро о смене сетевого подключения / маршрута.
+    pub fn notify_network_change(&self) {
+        self.shared.net_gen.fetch_add(1, Ordering::SeqCst);
+        let _ = self.tx.send(Msg::NetworkChanged);
+    }
+
+    /// Уведомить ядро о пробуждении системы после сна / гибернации.
+    pub fn notify_wake(&self) {
+        self.shared.net_gen.fetch_add(1, Ordering::SeqCst);
+        let _ = self.tx.send(Msg::Wake);
+    }
+
+    /// Найти запущенные на `127.0.0.1` сторонние прокси, исключая порты самого Hop.
+    pub fn detect_local_proxies(&self) -> Vec<DetectedProxy> {
+        let st = self.shared.settings.lock().unwrap();
+        let proxy_chk = self.shared.proxy_check_port.load(Ordering::SeqCst);
+        let excluded = [
+            st.main_port,
+            st.antigravity_port,
+            PORT_CLASH,
+            pac::PORT_PAC,
+            ExitKind::Own.check_port(),
+            ExitKind::OwnUdp.check_port(),
+            ExitKind::Proxy.check_port(),
+            proxy_chk,
+        ];
+        crate::proxy_link::detect_local_proxies(&excluded)
+    }
+
     /// Запросить проверку обновлений прямо сейчас.
     pub fn check_updates_now(&self) {
         if let Some(u) = self.updater.lock().unwrap().as_ref() {
@@ -576,6 +955,47 @@ impl Core {
 
     pub fn system_proxy_enabled(&self) -> bool {
         self.shared.settings.lock().unwrap().system_proxy
+    }
+
+    pub fn ads_block_enabled(&self) -> bool {
+        self.shared.settings.lock().unwrap().ads_block
+    }
+
+    /// Включить или выключить блокировку рекламы через DNS Hop.
+    pub fn set_ads_block(&self, on: bool) -> Result<()> {
+        let _serial = self.shared.server_lock.lock().unwrap();
+        let has_servers = !self.shared.servers.lock().unwrap().is_empty();
+        let st_snapshot = {
+            let mut st = self.shared.settings.lock().unwrap();
+            st.ads_block = on;
+            st.save(&self.shared.paths.settings())?;
+            st.clone()
+        };
+        if !self.shared.dns_in_up.load(Ordering::SeqCst) {
+            if on {
+                log("реклама: включена в настройках, но DNS Hop (127.0.0.2:53) недоступен");
+            } else {
+                log("реклама: блокировка выключена");
+            }
+            return Ok(());
+        }
+        let need_download = on && ads::current(&self.shared.paths, &st_snapshot).is_none();
+        if need_download {
+            log("реклама: блокировка включена, скачиваю список…");
+            if let Some(a) = self.ads.lock().unwrap().as_ref() {
+                a.trigger();
+            }
+            return Ok(());
+        }
+        if has_servers {
+            apply_config_locked(&self.shared)?;
+        }
+        log(if on {
+            "реклама: блокировка включена"
+        } else {
+            "реклама: блокировка выключена"
+        });
+        Ok(())
     }
 
     /// Галочка «Системный прокси для ИИ»: apply/restore и запись в settings.json.
@@ -612,6 +1032,9 @@ impl Core {
 
     /// «Выйти»: сначала остановить проверки и sing-box, затем вернуть системный прокси.
     pub fn shutdown(&self) {
+        if let Some(mut a) = self.ads.lock().unwrap().take() {
+            a.signal_stop();
+        }
         if let Some(mut u) = self.updater.lock().unwrap().take() {
             u.signal_stop();
         }
@@ -633,6 +1056,10 @@ impl Core {
                 Err(e) => log(format!("системный прокси не возвращён: {e}")),
             }
         }
+        if let Some(s) = self.sni.lock().unwrap().take() {
+            s.stop();
+        }
+        self.shared.sni_up.store(false, Ordering::SeqCst);
         if let Some(p) = self.pac.lock().unwrap().take() {
             p.stop();
         }
@@ -835,6 +1262,10 @@ mod tests {
         bad_link.own_link = "http://invalid".into();
         assert!(core.save_config(bad_link).is_err());
 
+        let mut bad_allow = core.current_config();
+        bad_allow.ads_allow = vec!["not a domain".into()];
+        assert!(core.save_config(bad_allow).is_err());
+
         fs::write(paths.sing_box_config(), b"{}").unwrap();
         let mut clear = core.current_config();
         clear.own_link.clear();
@@ -843,6 +1274,7 @@ mod tests {
         clear.antigravity_port = 1514;
         clear.presets.gemini = true;
         clear.custom_domains = vec!["example.org".into()];
+        clear.ads_allow = vec!["https://Metrika.Yandex.ru/".into()];
         clear.check_targets = CheckTargets {
             anthropic: true,
             openai: false,
@@ -861,6 +1293,7 @@ mod tests {
         assert_eq!(cur.antigravity_port, 1514);
         assert!(cur.presets.gemini);
         assert_eq!(cur.custom_domains, vec!["example.org".to_string()]);
+        assert_eq!(cur.ads_allow, vec!["metrika.yandex.ru".to_string()]);
         assert_eq!(
             cur.check_targets,
             CheckTargets { anthropic: true, openai: false, antigravity: true }
@@ -896,6 +1329,7 @@ mod tests {
                 name: "srv".into(),
             }),
             own_udp: None,
+            proxy: None,
         };
         servers.save(&paths.servers()).unwrap();
 

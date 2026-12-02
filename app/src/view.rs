@@ -17,6 +17,10 @@ pub fn exit_label(snap: &Snapshot, k: ExitKind) -> String {
             Some(n) => format!("UDP · {n}"),
             None => exit_name(k).to_string(),
         },
+        ExitKind::Proxy => match &snap.proxy_name {
+            Some(n) => format!("Прокси · {n}"),
+            None => exit_name(k).to_string(),
+        },
     }
 }
 

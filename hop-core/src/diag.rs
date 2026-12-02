@@ -14,6 +14,7 @@ use chrono::Local;
 use crate::core::Shared;
 use crate::hy2;
 use crate::pac::PORT_PAC;
+use crate::proxy_link::ProxyLink;
 use crate::settings::{ExitSetting, Servers};
 use crate::singbox_config::PORT_CLASH;
 use crate::state::{ExitCheck, ExitKind, ProbeResult, Verdict};
@@ -119,6 +120,37 @@ impl RedactSecrets {
             }
         }
 
+        if let Some(proxy) = &servers.proxy {
+            let link = proxy.link.trim();
+            if !link.is_empty() {
+                exact.insert(link.to_string());
+            }
+            insert_name_if_specific(&mut exact, &proxy.name);
+            if let Ok(p) = ProxyLink::parse(link) {
+                if !p.is_loopback_or_local() {
+                    insert_host(&mut hosts, &p.host);
+                }
+                if let Some(ref sni) = p.sni
+                    && !p.is_loopback_or_local()
+                {
+                    insert_host(&mut hosts, sni);
+                }
+                if let Some(u) = p.username
+                    && u.chars().count() >= 4
+                {
+                    exact.insert(u);
+                }
+                if let Some(pw) = p.password
+                    && pw.chars().count() >= 4
+                {
+                    exact.insert(pw);
+                }
+                if let Some(n) = p.name {
+                    insert_name_if_specific(&mut exact, &n);
+                }
+            }
+        }
+
         let mut home_dirs = HashSet::new();
         for var in ["USERPROFILE", "HOME"] {
             if let Ok(val) = std::env::var(var) {
@@ -204,14 +236,15 @@ fn is_common_word(s: &str) -> bool {
 }
 
 /// Проверяет список локальных портов на `127.0.0.1` параллельно с таймаутом 150 мс.
-pub fn check_ports(main_port: u16, antigravity_port: u16) -> Vec<PortStatus> {
-    let specs: [(&'static str, u16); 6] = [
+pub fn check_ports(main_port: u16, antigravity_port: u16, proxy_check_port: u16) -> Vec<PortStatus> {
+    let specs: [(&'static str, u16); 7] = [
         ("Основной прокси", main_port),
         ("Antigravity", antigravity_port),
         ("Clash API", PORT_CLASH),
         ("PAC-сервер", PORT_PAC),
         ("Проверка TCP (own)", ExitKind::Own.check_port()),
         ("Проверка UDP (own-udp)", ExitKind::OwnUdp.check_port()),
+        ("Проверка прокси (proxy)", proxy_check_port),
     ];
 
     thread::scope(|s| {
@@ -1021,7 +1054,11 @@ pub fn build_report(shared: &Shared) -> String {
     let servers = shared.servers.lock().unwrap().clone();
     let secrets = RedactSecrets::from_runtime(&servers, &shared.secret);
 
-    let ports = check_ports(settings.main_port, settings.antigravity_port);
+    let ports = check_ports(
+        settings.main_port,
+        settings.antigravity_port,
+        shared.proxy_check_port.load(Ordering::SeqCst),
+    );
     let stderr_errs = collect_singbox_stderr_errors(&shared.paths.sing_box_stderr_log());
     let log_errs = collect_singbox_log_errors(&shared.paths.sing_box_log());
 
@@ -1039,14 +1076,17 @@ pub fn build_report(shared: &Shared) -> String {
         ExitSetting::Auto => "Авто",
         ExitSetting::Own => "TCP (own)",
         ExitSetting::OwnUdp => "UDP (own-udp)",
+        ExitSetting::Proxy => "Прокси (proxy)",
     };
     let current_exit = match snap.current {
         Some(ExitKind::Own) => "TCP (own)",
         Some(ExitKind::OwnUdp) => "UDP (own-udp)",
+        Some(ExitKind::Proxy) => "Прокси (proxy)",
         None => "не выбран",
     };
     let tcp_configured = if servers.own.is_some() { "настроен" } else { "не задан" };
     let udp_configured = if servers.own_udp.is_some() { "настроен" } else { "не задан" };
+    let proxy_configured = if servers.proxy.is_some() { "настроен" } else { "не задан" };
 
     let sysproxy_status = if !shared.platform.supports_sysproxy() {
         "не поддерживается на этой ОС".to_string()
@@ -1068,6 +1108,29 @@ pub fn build_report(shared: &Shared) -> String {
         "не запущен"
     };
 
+    let dns_status = if !shared.platform.supports_dns_sni() {
+        "не используется"
+    } else if shared.dns_in_up.load(Ordering::SeqCst) {
+        "включён (127.0.0.2:53)"
+    } else {
+        "не запущен (127.0.0.2:53 занят)"
+    };
+
+    let sni_status = if !shared.platform.supports_dns_sni() {
+        "не используется"
+    } else if shared.sni_up.load(Ordering::SeqCst) {
+        "запущен (127.0.0.2:443)"
+    } else {
+        "не запущен (127.0.0.2:443 занят)"
+    };
+
+    let ads_state = if settings.ads_block { "вкл" } else { "выкл" };
+    let ads_file = if crate::ads::valid(&shared.paths, &shared.paths.ads_ruleset()) {
+        "ads.srs валиден"
+    } else {
+        "ads.srs отсутствует"
+    };
+
     let update_status = match &snap.available_update {
         Some(u) => format!("доступна {} ({})", u.version, u.tag),
         None => "нет (или не проверялось)".to_string(),
@@ -1085,6 +1148,7 @@ pub fn build_report(shared: &Shared) -> String {
     out.push_str(&format!("Активный выход: {current_exit}\n"));
     out.push_str(&format!("TCP-сервер: {tcp_configured}\n"));
     out.push_str(&format!("UDP-сервер: {udp_configured}\n"));
+    out.push_str(&format!("Сторонний прокси: {proxy_configured}\n"));
     if servers.own.is_some() {
         out.push_str(&format!("Проверка TCP: {}\n", format_check_summary(snap.own_check)));
     }
@@ -1094,8 +1158,17 @@ pub fn build_report(shared: &Shared) -> String {
             format_check_summary(snap.own_udp_check)
         ));
     }
+    if servers.proxy.is_some() {
+        out.push_str(&format!(
+            "Проверка прокси: {}\n",
+            format_check_summary(snap.proxy_check)
+        ));
+    }
     out.push_str(&format!("Системный прокси: {sysproxy_status}\n"));
     out.push_str(&format!("PAC-сервер: {pac_status}\n"));
+    out.push_str(&format!("DNS Hop: {dns_status}\n"));
+    out.push_str(&format!("SNI-пересыльщик: {sni_status}\n"));
+    out.push_str(&format!("Блокировка рекламы: {ads_state} ({ads_file})\n"));
     out.push_str(&format!("Обновление: {update_status}\n\n"));
 
     out.push_str("--- Локальные порты (127.0.0.1) ---\n");
@@ -1203,6 +1276,7 @@ mod tests {
                 link: "hysteria2://Hy2Pass999@udp.secret-node.example:8443/?sni=example.org&obfs=salamander&obfs-password=ObfsPass888&pubkey-sha256=CertHashXYZ123#Server".into(),
                 name: "Server".into(),
             }),
+            proxy: None,
         };
         let secrets = RedactSecrets::from_runtime(&servers, "clashApiSecret999");
 
@@ -1351,6 +1425,7 @@ mod tests {
                 name: "MyPrivateNode".into(),
             }),
             own_udp: None,
+            proxy: None,
         };
 
         let mut snap = Snapshot::new(
@@ -1374,10 +1449,17 @@ mod tests {
             sysproxy_lock: Mutex::new(()),
             unconfirmed: AtomicBool::new(false),
             bound_iface: Mutex::new(None),
+            bound_net_sig: Mutex::new(None),
+            proxy_check_port: std::sync::atomic::AtomicU16::new(ExitKind::Proxy.check_port()),
             pac_up: AtomicBool::new(false),
             pac_body: Arc::new(Mutex::new(String::new())),
+            dns_in_up: AtomicBool::new(false),
+            sni_up: AtomicBool::new(false),
+            custom_domains: Arc::new(Mutex::new(Vec::new())),
+            sni_main_port: Arc::new(std::sync::atomic::AtomicU16::new(1400)),
             supervisor: OnceLock::new(),
             config_gen: AtomicU64::new(1),
+            net_gen: AtomicU64::new(1),
         };
 
         let report_clean = build_report(&shared);
@@ -1385,6 +1467,10 @@ mod tests {
         assert!(report_clean.contains(&format!("Основной прокси: {open_port} — слушает")));
         assert!(report_clean.contains("TCP-сервер: настроен"));
         assert!(report_clean.contains("UDP-сервер: не задан"));
+        assert!(report_clean.contains("Сторонний прокси: не задан"));
+        assert!(report_clean.contains("DNS Hop:"));
+        assert!(report_clean.contains("SNI-пересыльщик:"));
+        assert!(report_clean.contains("Блокировка рекламы: выкл (ads.srs отсутствует)"));
         assert!(!report_clean.contains("MyPrivateNode"));
         assert!(!report_clean.contains("SuperSecretPw"));
         assert!(!report_clean.contains("secret.vpn.example"));

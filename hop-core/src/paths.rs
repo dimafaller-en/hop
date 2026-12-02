@@ -89,6 +89,10 @@ impl CorePaths {
     pub fn sing_box_log(&self) -> PathBuf {
         self.logs_dir.join("sing-box.log")
     }
+
+    pub fn ads_ruleset(&self) -> PathBuf {
+        self.config_dir.join("ads.srs")
+    }
 }
 
 #[cfg(test)]
@@ -110,6 +114,7 @@ mod tests {
         assert_eq!(p.app_log(), home.join("logs").join("hop.log"));
         assert_eq!(p.sing_box_stderr_log(), home.join("logs").join("sing-box.stderr.log"));
         assert_eq!(p.sing_box_log(), home.join("logs").join("sing-box.log"));
+        assert_eq!(p.ads_ruleset(), home.join("config").join("ads.srs"));
     }
 
     #[test]

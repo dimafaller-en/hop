@@ -1,3 +1,3 @@
 [workspace]
-members = ["hop-core", "app"]
+members = ["hop-core", "app", "platforms/linux"]
 resolver = "3"

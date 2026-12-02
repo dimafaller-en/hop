@@ -1,0 +1,33 @@
+# Maintainer: Dima Faller <noreply@github.com>
+
+pkgname=hop-bin
+pkgver=1.1.0
+pkgrel=1
+pkgdesc='Local selective AI proxy (TUI/CLI/daemon) powered by sing-box'
+arch=('x86_64')
+url='https://github.com/dimafaller-en/hop'
+license=('MIT')
+depends=('sing-box')
+optdepends=(
+  'wl-clipboard: копирование в Wayland'
+  'xclip: копирование в X11'
+)
+provides=('hop')
+conflicts=('hop')
+source=("https://github.com/dimafaller-en/hop/releases/download/v${pkgver}/Hop-Linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  local src_dir="${srcdir}"
+  if [[ -d "${srcdir}/Hop-Linux-x86_64" ]]; then
+    src_dir="${srcdir}/Hop-Linux-x86_64"
+  fi
+
+  install -Dm755 "${src_dir}/hop" "${pkgdir}/usr/bin/hop"
+  install -Dm644 "${src_dir}/hop.desktop" "${pkgdir}/usr/share/applications/hop.desktop"
+  install -Dm644 "${src_dir}/hop.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/hop.png"
+
+  if [[ -f "${src_dir}/LICENSE" ]]; then
+    install -Dm644 "${src_dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
+}

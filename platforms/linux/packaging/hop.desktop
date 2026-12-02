@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Hop
+Comment=Hop AI Proxy
+Exec=hop
+Icon=hop
+Terminal=true
+StartupWMClass=hop-tui
+Categories=Network;Utility;

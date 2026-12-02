@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/dimafaller-en/hop/actions/workflows/ci.yml/badge.svg)](https://github.com/dimafaller-en/hop/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/dimafaller-en/hop?label=release)](https://github.com/dimafaller-en/hop/releases)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20%2F%20Linux%20CLI-0078D4)](PORTING.md)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20TUI%20%7C%20macOS%20CLI-0078D4)](PORTING.md)
 [![sing-box](https://img.shields.io/badge/sing--box-1.14.4-22c55e)](https://github.com/SagerNet/sing-box)
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange)](Cargo.toml)
 
@@ -43,6 +43,7 @@
 - `scripts/hop-unix.sh` — консольный скрипт настройки и запуска локального прокси для macOS и Linux (без GUI, на базе `sing-box`).
 - `scripts/start-antigravity.ps1` — запуск Google Antigravity IDE / CLI через отдельный порт `1414`.
 - `scripts/install-antigravity-launcher.ps1` и `scripts/AntigravityLauncher.cs` — настройка ярлыка Antigravity в меню «Пуск» и на панели задач для запуска через Hop.
+- `scripts/hop-dns.ps1` — переключение DNS Windows на локальный DNS Hop (`127.0.0.2`) для программ без системного прокси и системной блокировки рекламы.
 - `README.md` и `SERVER-SETUP.md` — инструкции по настройке приложения и серверов.
 
 ## Что понадобится заранее
@@ -87,7 +88,7 @@ Hop проверит конфигурацию через `sing-box`, подни�
 
 ## Значок в трее
 
-Нажмите левой или правой кнопкой мыши по значку Hop в трее — откроется карточка управления (в стиле Windows 11, с автоматической светлой или тёмной темой): статус и активный выход, пинг каждого сервиса в мс, быстрое переключение **Авто / UDP / TCP**, переключатели системного прокси и автозапуска, кнопки проверки, настроек, журнала и выхода.
+Нажмите левой или правой кнопкой мыши по значку Hop в трее — откроется карточка управления (в стиле Windows 11, с автоматической светлой или тёмной темой): статус и активный выход, пинг каждого сервиса в мс, быстрое переключение **Авто / UDP / TCP / Прокси**, переключатели системного прокси, блокировки рекламы и автозапуска, быстрое копирование адресов локального прокси (**Прокси :1400**, **Antigravity :1414**) и кнопки проверки, настроек, журнала, копирования диагностики и выхода.
 
 | Цвет значка | Значение |
 | --- | --- |
@@ -100,17 +101,19 @@ Hop проверит конфигурацию через `sing-box`, подни�
 
 Откройте **«Настройки…»** из карточки по левому клику или из правого меню трея.
 
-- **UDP-сервер / TCP-сервер** — вставьте новую ссылку, чтобы заменить сервер, или нажмите **«Очистить»** и **«Сохранить»**, чтобы удалить его. Если удалить оба сервера, Hop остановит `sing-box` и вернёт системные настройки прокси Windows.
+- **UDP-сервер / TCP-сервер / Сторонний VPN (запасной прокси)** — вставьте новую ссылку (`hysteria2://`, `vless://`/`trojan://` или адрес локального прокси `http://…` / `socks5://…` / порт стороннего VPN; для поиска запущенного клиента есть кнопка **«Найти»**), либо нажмите **«Очистить»** и **«Сохранить»**, чтобы удалить его. При удалении всех выходов Hop остановит `sing-box` и вернёт системные настройки прокси Windows. При смене сети (Wi-Fi/Ethernet) или выходе ПК из сна Hop сразу обновляет привязку интерфейса и перепроверяет выходы.
 - **Быстрые наборы доменов** — включают готовые группы одной галочкой:
   - **Gemini / AI Studio** (`gemini.google.com`, `aistudio.google.com`, `makersuite.google.com`, `generativelanguage.googleapis.com`, `alkalimakersuite-pa.clients6.google.com`)
   - **Dev ИИ** (`cursor.sh`, `cursor.com`, `cursor-cdn.com`, `copilot.github.com`, `githubcopilot.com`, `copilot-proxy.githubusercontent.com`)
   - **Дизайн / заметки** (`figma.com`, `notion.so`, `notion.site`, `notion.com`)
 - **Свои домены** — дополнительные сайты, которые тоже должны идти через прокси (по одному домену на строку). Поддомены подключаются автоматически.
+- **Исключения антирекламы** — домены, которые не нужно блокировать при включённой блокировке рекламы (по умолчанию `metrika.yandex.ru`, `analytics.google.com`, `ads.vk.com`, `ads.yandex.ru`).
 - **Проверять сервисы** — галочки **Anthropic**, **OpenAI** и **Antigravity** определяют, какие сервисы проверяются каждые 30 секунд и влияют на цвет значка и автопереключение.
 - **Основной порт** (по умолчанию `1400`) — локальный HTTP/SOCKS прокси для ИИ-доменов и ваших доменов.
 - **Порт Antigravity** (по умолчанию `1414`) — отдельный прокси для Google Antigravity.
+- **Экспорт и импорт (`.hop`)** — кнопки **«Экспорт…»** и **«Импорт…»** в окне **«Настройки…»** сохраняют и переносят настройки, пресеты, домены, порты и (по выбору) ссылки на серверы в переносимый файл `.hop` (совместим с Linux-версией `hop`).
 
-> Служебные порты `1402`, `1403`, `1411` и `1413` зарезервированы за Hop — их нельзя указывать как основной или порт Antigravity.
+> Служебные порты `1402`, `1403`, `1411`, `1412` и `1413` зарезервированы за Hop — их нельзя указывать как основной или порт Antigravity.
 
 ## Как подключить программы
 
@@ -143,6 +146,18 @@ $env:HTTPS_PROXY = "http://127.0.0.1:1400"
 
 Чтобы Antigravity запускался через Hop прямо с панели задач или из меню «Пуск», можно один раз выполнить `.\scripts\install-antigravity-launcher.ps1` (при установленном Hop и ярлыке `Hop.lnk` в меню «Пуск»).
 
+### Программы без системного прокси (`scripts/hop-dns.ps1`)
+
+Если программа не использует системный прокси Windows и переменные окружения `HTTP_PROXY` / `HTTPS_PROXY`, направить её трафик через Hop можно с помощью локального DNS Hop (`127.0.0.2`). Для смены DNS Windows скрипт запросит права администратора (UAC):
+
+```powershell
+.\scripts\hop-dns.ps1 on      # включить подмену DNS и правила NRPT
+.\scripts\hop-dns.ps1 status  # посмотреть текущие правила NRPT и DNS адаптеров
+.\scripts\hop-dns.ps1 off     # вернуть исходные настройки DNS
+```
+
+Перед длительным выключением Hop обязательно верните прежний DNS командой `.\scripts\hop-dns.ps1 off` (резервная копия адаптеров сохраняется в `config/dns-backup.json`).
+
 ## Где хранятся настройки и журнал
 
 - Если папка с `Hop.exe` доступна на запись (например, `C:\Hop`), конфиги и журналы лежат рядом в `config/` и `logs/`.
@@ -150,25 +165,60 @@ $env:HTTPS_PROXY = "http://127.0.0.1:1400"
 
 Открыть их можно прямо из карточки или меню трея: **«Папка настроек»** и **«Открыть журнал»**.
 
-## macOS и Linux
+## Linux и macOS
 
-Само графическое приложение `Hop.exe` работает только на Windows, но в архиве есть скрипт `scripts/hop-unix.sh` — он настраивает точно такой же локальный `sing-box` на macOS (`launchd`) и Linux (`systemd --user`, без `sudo`), с теми же портами `1400` / `1414` и автопереключением между UDP (`hysteria2://`) и TCP (`vless://` TCP/WS/gRPC или `trojan://`).
+### Linux (`hop` — TUI, CLI и фоновый демон)
 
-1. **Установите `sing-box`** (на macOS с Homebrew скрипт поставит его сам):
+Для Linux есть полноценный клиент `hop` (`platforms/linux/`) поверх `hop-core`: интерактивный TUI в терминале, фоновый демон (`systemd --user` или PID-fallback при отсутствии user-сессии), автопереключение UDP/TCP, проверка сервисов и системный прокси (`gsettings` / `proxy.env`).
+
+1. **Установка:**
+   - **Arch Linux / Omarchy (AUR):**
+     ```bash
+     yay -S hop-bin   # или paru -S hop-bin (PKGBUILD также в platforms/linux/packaging/aur/)
+     ```
+   - **Debian / Ubuntu (`.deb`):** скачайте `hop_<версия>_amd64.deb` со страницы [GitHub Releases](https://github.com/dimafaller-en/hop/releases) и выполните:
+     ```bash
+     sudo apt install ./hop_<версия>_amd64.deb
+     ```
+   - **Универсальный архив (`.tar.gz`):** скачайте `Hop-Linux-x86_64.tar.gz`, распакуйте и запустите установщик:
+     ```bash
+     tar -xzf Hop-Linux-x86_64.tar.gz
+     cd Hop-Linux-x86_64
+     ./install.sh
+     ```
+     Скрипт поставит бинарник `hop` в `~/.local/bin` (или `/usr/local/bin` с `--system`), ярлык `.desktop`, иконку, при необходимости поможет установить `sing-box` и настроит службу `systemd --user`.
+
+2. **Настройка и повседневная работа:**
+   ```bash
+   hop setup                       # интерактивная настройка ссылок (или --udp / --tcp / --domains)
+   hop                             # открыть интерактивный TUI (на экране настроек [e]/[i] — экспорт/импорт .hop)
+   hop status                      # статус службы, адреса прокси и пинг сервисов
+   hop status --json               # машиночитаемый статус (удобно для Waybar и скриптов)
+   hop copy [main|ag|diag]         # скопировать адрес :1400, :1414 или диагностику (wl-copy / xclip / xsel / OSC 52)
+   eval "$(hop env)"               # задать HTTP_PROXY / HTTPS_PROXY в текущей оболочке (поддерживается --fish и --unset)
+   hop run claude                  # запустить программу с переменными прокси Hop (для :1414: hop run --ag agy)
+   hop export hop-config.hop       # экспортировать профиль .hop (добавьте --no-servers без ссылок на серверы)
+   hop import hop-config.hop       # импортировать профиль .hop в работающий демон или оффлайн-конфиг
+   ```
+
+3. **Omarchy / Hyprland и тайлинговые WM:**
+   Ярлык `hop.desktop` запускает TUI с `StartupWMClass=hop-tui`. Чтобы окно открывалось по центру поверх тайлов, выполните `hop install-desktop` и добавьте выведенные правила `windowrulev2` (`class:^(hop-tui)$`) в конфиг Hyprland.
+
+### macOS и скрипт `scripts/hop-unix.sh`
+
+На macOS (`launchd`) — а также на Linux как облегчённый вариант без бинарника `hop` — можно использовать консольный скрипт `scripts/hop-unix.sh` с теми же портами `1400` / `1414`:
+
+1. **Установите `sing-box`** (на macOS с Homebrew и на Linux скрипт умеет ставить `sing-box` сам: через `pacman`/`paru`/`yay` на Arch или официальный релиз `1.14.4` с проверкой SHA-256 в `~/.local/share/hop/bin/sing-box` без `sudo`):
    - macOS: `brew install sing-box`
-   - Linux: `bash <(curl -fsSL https://sing-box.app/install.sh)`
 2. **Запустите настройку** (из папки, куда распаковали архив):
    ```bash
    bash ./scripts/hop-unix.sh setup
    ```
-   Скрипт спросит ссылки `hysteria2://…` и `vless://…` / `trojan://…` (и при желании ваши домены), проверит конфиг через `sing-box check`, запустит фоновую службу и покажет статус с задержкой до Anthropic, OpenAI и Antigravity.
-3. **Подключите Claude Code / Codex CLI** (передавайте переменные нужной команде, чтобы не проксировать остальные утилиты в оболочке):
+   Скрипт спросит ссылки `hysteria2://…` и `vless://…` / `trojan://…` (и при желании ваши домены), проверит конфиг через `sing-box check`, запустит фоновую службу (`launchd`, `systemd --user` или PID-файл) и покажет адреса прокси и задержку до сервисов.
+3. **Копирование адреса, Antigravity и управление службой:**
    ```bash
-   HTTP_PROXY="http://127.0.0.1:1400" HTTPS_PROXY="http://127.0.0.1:1400" claude
-   ```
-4. **Google Antigravity и управление службой:**
-   ```bash
-   bash ./scripts/hop-unix.sh status               # статус и пинг Anthropic / OpenAI / Antigravity
+   bash ./scripts/hop-unix.sh status               # статус, адреса 1400/1414 и пинг сервисов
+   bash ./scripts/hop-unix.sh copy                 # скопировать http://127.0.0.1:1400 (или copy ag для :1414)
    bash ./scripts/hop-unix.sh antigravity          # запуск Antigravity IDE через :1414
    bash ./scripts/hop-unix.sh antigravity --cli    # запуск Antigravity CLI (agy)
    bash ./scripts/hop-unix.sh restart              # перезапуск (также start / stop / logs / uninstall)
@@ -178,9 +228,14 @@ $env:HTTPS_PROXY = "http://127.0.0.1:1400"
 
 ## Блокировка рекламы
 
-Hop не вмешивается в системный DNS и сам рекламу не режет. Если нужна блокировка рекламы, используйте любой привычный способ — они не конфликтуют с Hop:
+В карточке трея есть переключатель **«Блокировать рекламу»** (по умолчанию выключен). При его включении Hop автоматически скачивает и раз в сутки обновляет список `sing-geosite` (`category-ads-all`) в `config/ads.srs` и фильтрует рекламные домены на уровне локального DNS Hop (`127.0.0.2`).
+
+- **Исключения (`ads_allow`):** задаются в **«Настройки…» → «Исключения антирекламы»** (по умолчанию туда добавлены `metrika.yandex.ru`, `analytics.google.com`, `ads.vk.com`, `ads.yandex.ru`).
+- **Подключение системного DNS:** чтобы блокировка работала во всех программах Windows, нужно переключить DNS на Hop командой `.\scripts\hop-dns.ps1 on` (без этого Windows продолжит использовать DNS провайдера в обход `127.0.0.2`).
+
+Сторонние способы блокировки тоже не конфликтуют с Hop:
 - **В браузере:** расширение **uBlock Origin** (или uBlock Origin Lite).
-- **На весь Windows:** пропишите в параметрах сети Windows фильтрующий DNS over HTTPS, например **AdGuard DNS** (`94.140.14.14` / `dns.adguard-dns.com`) или **NextDNS**.
+- **На весь Windows:** фильтрующий DNS over HTTPS в параметрах сети Windows, например **AdGuard DNS** (`94.140.14.14` / `dns.adguard-dns.com`) или **NextDNS**.
 
 ## Частые проблемы
 
@@ -222,7 +277,7 @@ pwsh .\installer\build.ps1
 
 ### Автосборка релизов в GitHub Actions
 
-В репозитории настроен workflow `.github/workflows/release.yml`: при пуше тега `v*` (например, `git tag v1.0.0 && git push origin v1.0.0`) он автоматически прогоняет тесты, собирает `Hop.exe`, скачивает официальный `sing-box` с проверкой SHA-256 и публикует `Hop-Setup-x64.exe`, `Hop-Windows-x64.zip` и `SHA256SUMS.txt` в GitHub Releases.
+В репозитории настроен workflow `.github/workflows/release.yml`: при пуше тега `v*` (например, `git tag v1.0.0 && git push origin v1.0.0`) он автоматически прогоняет тесты, собирает `Hop.exe` (Windows) и `hop` (`hop-linux`), скачивает официальный `sing-box` с проверкой SHA-256 и публикует `Hop-Setup-x64.exe`, `Hop-Windows-x64.zip`, `Hop-Linux-x86_64.tar.gz`, `hop_<версия>_amd64.deb` и единый `SHA256SUMS.txt` в GitHub Releases.
 
 ## Разработка под другие платформы
 

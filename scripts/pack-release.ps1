@@ -42,6 +42,7 @@ try {
         Copy-Item (Join-Path $root 'scripts\start-antigravity.ps1') (Join-Path $stage 'scripts') -Force
         Copy-Item (Join-Path $root 'scripts\AntigravityLauncher.cs') (Join-Path $stage 'scripts') -Force
         Copy-Item (Join-Path $root 'scripts\install-antigravity-launcher.ps1') (Join-Path $stage 'scripts') -Force
+        Copy-Item (Join-Path $root 'scripts\hop-dns.ps1') (Join-Path $stage 'scripts') -Force
         Copy-Item (Join-Path $root 'scripts\setup-vps.sh') (Join-Path $stage 'scripts') -Force
         Copy-Item (Join-Path $root 'scripts\hop-unix.sh') (Join-Path $stage 'scripts') -Force
 

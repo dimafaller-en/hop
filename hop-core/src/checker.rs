@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,8 @@ use anyhow::{Result, bail};
 use serde_json::json;
 
 use crate::applog::log;
-use crate::core::{can_use_sysproxy, Shared};
+use crate::core::{Shared, can_use_sysproxy};
+use crate::proxy_link::ProxyProto;
 use crate::settings::{CheckTargets, ExitSetting};
 use crate::singbox_config::{self, Options, PORT_CLASH, SELECTORS};
 use crate::state::{ExitCheck, ExitKind, Notice, ProbeResult, Verdict};
@@ -26,6 +27,10 @@ pub enum Msg {
     ServerChanged,
     /// sing-box поднялся: выставить селекторы заново и проверить.
     SingboxReady,
+    /// Сменилась сеть или маршрут: пересчитать интерфейс/сигнатуру и ускорить проверку.
+    NetworkChanged,
+    /// Система проснулась после сна: проверить сеть и при сбое сбросить сокеты.
+    Wake,
     Stop,
 }
 
@@ -63,9 +68,8 @@ fn probe(port: u16, url: &str) -> ProbeResult {
     }
 }
 
-fn check_exit(kind: ExitKind, targets: CheckTargets) -> ExitCheck {
+fn check_exit(port: u16, targets: CheckTargets) -> ExitCheck {
     let targets = targets.normalized();
-    let port = kind.check_port();
     thread::scope(|s| {
         let a = targets.anthropic.then(|| s.spawn(|| probe(port, URL_ANTHROPIC)));
         let o = targets.openai.then(|| s.spawn(|| probe(port, URL_OPENAI)));
@@ -109,6 +113,7 @@ pub fn exit_name(k: ExitKind) -> &'static str {
     match k {
         ExitKind::Own => "TCP (VLESS/Trojan)",
         ExitKind::OwnUdp => "UDP (Hysteria2)",
+        ExitKind::Proxy => "Прокси (VPN)",
     }
 }
 
@@ -155,15 +160,17 @@ pub fn switch_to(shared: &Shared, kind: ExitKind) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
 struct Counters {
-    bad: [u32; 2],
-    good: [u32; 2],
+    bad: [u32; 3],
+    good: [u32; 3],
 }
 
 fn idx(k: ExitKind) -> usize {
     match k {
         ExitKind::Own => 0,
         ExitKind::OwnUdp => 1,
+        ExitKind::Proxy => 2,
     }
 }
 
@@ -172,39 +179,26 @@ fn decide(
     setting: ExitSetting,
     has_own: bool,
     has_udp: bool,
+    has_proxy: bool,
     current: Option<ExitKind>,
     good_now: &dyn Fn(ExitKind) -> bool,
     c: &Counters,
 ) -> Option<ExitKind> {
-    if !has_own && !has_udp {
+    if !has_own && !has_udp && !has_proxy {
         return None;
     }
-    let avail: Vec<ExitKind> = match setting {
-        ExitSetting::Own if has_own => {
-            if has_udp {
-                vec![ExitKind::Own, ExitKind::OwnUdp]
-            } else {
-                vec![ExitKind::Own]
-            }
-        }
-        ExitSetting::OwnUdp if has_udp => {
-            if has_own {
-                vec![ExitKind::OwnUdp, ExitKind::Own]
-            } else {
-                vec![ExitKind::OwnUdp]
-            }
-        }
-        _ => {
-            let mut v = Vec::with_capacity(2);
-            if has_udp {
-                v.push(ExitKind::OwnUdp);
-            }
-            if has_own {
-                v.push(ExitKind::Own);
-            }
-            v
-        }
+    let order: [ExitKind; 3] = match setting {
+        ExitSetting::Own if has_own => [ExitKind::Own, ExitKind::OwnUdp, ExitKind::Proxy],
+        ExitSetting::OwnUdp if has_udp => [ExitKind::OwnUdp, ExitKind::Own, ExitKind::Proxy],
+        ExitSetting::Proxy if has_proxy => [ExitKind::Proxy, ExitKind::OwnUdp, ExitKind::Own],
+        _ => [ExitKind::OwnUdp, ExitKind::Own, ExitKind::Proxy],
     };
+    let has = |k: ExitKind| match k {
+        ExitKind::Own => has_own,
+        ExitKind::OwnUdp => has_udp,
+        ExitKind::Proxy => has_proxy,
+    };
+    let avail: Vec<ExitKind> = order.into_iter().filter(|&k| has(k)).collect();
 
     let cur = current.filter(|k| avail.contains(k)).unwrap_or(avail[0]);
     if c.bad[idx(cur)] >= 2
@@ -223,53 +217,116 @@ fn decide(
     Some(cur)
 }
 
-/// Если сменился физический адаптер — перегенерировать конфиг и перезапустить sing-box.
-fn refresh_network(shared: &Shared) {
+/// Если сменился физический адаптер или сигнатура сети — перегенерировать конфиг и перезапустить sing-box.
+/// Возвращает `true`, если `sing-box` был перезапущен.
+fn refresh_network(shared: &Shared) -> bool {
     let Ok(_serial) = shared.server_lock.try_lock() else {
-        return;
+        return false;
     };
     let servers = shared.servers.lock().unwrap().clone();
     let own = crate::core::parse_stored(&servers);
     let udp = crate::core::parse_stored_udp(&servers);
-    if own.is_none() && udp.is_none() {
-        return;
+    let proxy = crate::core::parse_stored_proxy(&servers);
+    if own.is_none() && udp.is_none() && proxy.is_none() {
+        return false;
     }
     let iface = shared.platform.physical_default_interface();
-    if *shared.bound_iface.lock().unwrap() == iface {
-        return;
+    let net_sig = shared.platform.network_signature();
+    let iface_changed = *shared.bound_iface.lock().unwrap() != iface;
+    let sig_changed = *shared.bound_net_sig.lock().unwrap() != net_sig;
+    if !iface_changed && !sig_changed {
+        return false;
     }
     let snap = shared.state.snapshot();
-    let (main_port, antigravity_port, domains) = {
-        let st = shared.settings.lock().unwrap();
-        (st.main_port, st.antigravity_port, st.effective_domains())
+    let st = shared.settings.lock().unwrap().clone();
+    let domains = st.effective_domains();
+    let dns_in = shared.dns_in_up.load(Ordering::SeqCst);
+    let dns_redirect = dns_in && shared.sni_up.load(Ordering::SeqCst);
+    let ads_opt = if dns_in {
+        crate::ads::current(&shared.paths, &st)
+    } else {
+        None
     };
+    let proxy_chk_port = shared.proxy_check_port.load(Ordering::SeqCst);
     let cfg = match singbox_config::build_for_paths(
         &Options {
             own: own.as_ref(),
             own_udp: udp.as_ref(),
+            proxy: proxy.as_ref(),
+            proxy_check_port: Some(proxy_chk_port),
             default_exit: snap.current,
             secret: &shared.secret,
             bind_interface: iface.as_deref(),
-            main_port,
-            antigravity_port,
+            main_port: st.main_port,
+            antigravity_port: st.antigravity_port,
             custom_domains: &domains,
+            ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
+            dns_in,
+            dns_redirect,
+            dns_server: st.dns_server.as_deref(),
+            dns_bootstrap: st.dns_bootstrap.as_deref(),
         },
         &shared.paths,
     ) {
         Ok(c) => c,
         Err(e) => {
             log(format!("сеть: не удалось собрать конфиг: {e}"));
-            return;
+            return false;
         }
     };
     if let Err(e) = singbox_config::write_and_check(&shared.paths, &cfg) {
         log(format!("сеть: новый конфиг не принят: {e}"));
-        return;
+        return false;
     }
     *shared.bound_iface.lock().unwrap() = iface.clone();
-    crate::core::log_iface(&iface);
-    if let Some(sup) = shared.supervisor.get() {
+    *shared.bound_net_sig.lock().unwrap() = net_sig;
+    if iface_changed {
+        crate::core::log_iface(&iface);
+    } else {
+        log("сеть: сигнатура маршрута изменилась, конфиг обновлён");
+    }
+    if snap.singbox.ready
+        && let Some(sup) = shared.supervisor.get()
+    {
         sup.restart();
+        return true;
+    }
+    false
+}
+
+/// Если внешний прокси сохранён с `ProxyProto::Auto`, попробовать определить протокол при доступности порта.
+fn maybe_upgrade_auto_proxy(shared: &Shared) {
+    let Ok(_serial) = shared.server_lock.try_lock() else {
+        return;
+    };
+    let mut servers = shared.servers.lock().unwrap().clone();
+    let Some(mut proxy) = crate::core::parse_stored_proxy(&servers) else {
+        return;
+    };
+    if proxy.proto != ProxyProto::Auto {
+        return;
+    }
+    let Some((proto, _needs_auth)) =
+        crate::proxy_link::probe_port_protocol(&proxy.host, proxy.port)
+    else {
+        return;
+    };
+    if proto == ProxyProto::Auto {
+        return;
+    }
+    proxy.proto = proto;
+    if let Some(ref mut entry) = servers.proxy {
+        entry.link = proxy.normalized_link();
+    }
+    if let Err(e) = servers.save(&shared.paths.servers()) {
+        log(format!("прокси: не удалось сохранить определённый протокол: {e}"));
+        return;
+    }
+    *shared.servers.lock().unwrap() = servers;
+    if let Err(e) = crate::core::apply_config_locked(shared) {
+        log(format!("прокси: не удалось применить определённый протокол: {e}"));
+    } else {
+        log(format!("прокси: автоопределён протокол {:?}", proto));
     }
 }
 
@@ -280,39 +337,128 @@ pub fn spawn(shared: Arc<Shared>) -> (Sender<Msg>, JoinHandle<()>) {
 }
 
 fn run(shared: &Shared, rx: Receiver<Msg>) {
-    let mut c = Counters { bad: [0; 2], good: [0; 2] };
-    let mut last_text: [Option<String>; 2] = [None, None];
+    let mut c = Counters::default();
+    let mut last_text: [Option<String>; 3] = [None, None, None];
     let mut all_bad_cycles = 0u32;
     let mut all_bad_sent = false;
+    let mut override_wait: Option<Duration> = None;
+    let mut fast_confirm_once = false;
+    let mut awaiting_iface = false;
+    let mut net_none_retries = 0u32;
+    let mut wake_pending_restart = false;
 
     loop {
         let snap_wait = shared.state.snapshot();
         let wait = if snap_wait.has_any() && snap_wait.singbox.ready {
-            Duration::from_secs(shared.settings.lock().unwrap().check_interval_sec.max(5))
+            override_wait.take().unwrap_or_else(|| {
+                Duration::from_secs(shared.settings.lock().unwrap().check_interval_sec.max(5))
+            })
         } else {
+            override_wait = None;
             Duration::from_secs(1)
         };
+
         let mut reapply = false;
-        match rx.recv_timeout(wait) {
-            Err(RecvTimeoutError::Disconnected) | Ok(Msg::Stop) => return,
-            Err(RecvTimeoutError::Timeout) | Ok(Msg::CheckNow) => {}
-            Ok(Msg::ServerChanged) => {
-                c = Counters { bad: [0; 2], good: [0; 2] };
-                last_text = [None, None];
-                all_bad_cycles = 0;
-                all_bad_sent = false;
+        let mut saw_server_changed = false;
+        let mut saw_net_change = false;
+        let mut saw_wake = false;
+
+        let handle_msg = |msg: Msg,
+                          reapply: &mut bool,
+                          saw_server_changed: &mut bool,
+                          saw_net_change: &mut bool,
+                          saw_wake: &mut bool|
+         -> bool {
+            match msg {
+                Msg::Stop => return false,
+                Msg::CheckNow => {}
+                Msg::ServerChanged => *saw_server_changed = true,
+                Msg::SingboxReady => *reapply = true,
+                Msg::NetworkChanged => *saw_net_change = true,
+                Msg::Wake => *saw_wake = true,
             }
-            Ok(Msg::SingboxReady) => reapply = true,
+            true
+        };
+
+        match rx.recv_timeout(wait) {
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(msg) => {
+                if !handle_msg(
+                    msg,
+                    &mut reapply,
+                    &mut saw_server_changed,
+                    &mut saw_net_change,
+                    &mut saw_wake,
+                ) {
+                    return;
+                }
+                loop {
+                    match rx.try_recv() {
+                        Ok(next) => {
+                            if !handle_msg(
+                                next,
+                                &mut reapply,
+                                &mut saw_server_changed,
+                                &mut saw_net_change,
+                                &mut saw_wake,
+                            ) {
+                                return;
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => return,
+                    }
+                }
+            }
+        }
+
+        if saw_server_changed {
+            c = Counters::default();
+            last_text = [None, None, None];
+            all_bad_cycles = 0;
+            all_bad_sent = false;
+            fast_confirm_once = false;
+            awaiting_iface = false;
+            net_none_retries = 0;
+            wake_pending_restart = false;
+        }
+        if saw_net_change || saw_wake {
+            shared.net_gen.fetch_add(1, Ordering::SeqCst);
+            c = Counters::default();
+            last_text = [None, None, None];
+            all_bad_cycles = 0;
+            all_bad_sent = false;
+            fast_confirm_once = true;
+            awaiting_iface = true;
+            net_none_retries = 0;
+            if saw_wake {
+                wake_pending_restart = true;
+            }
         }
 
         let snap0 = shared.state.snapshot();
         if !snap0.has_any() {
             all_bad_cycles = 0;
             all_bad_sent = false;
+            awaiting_iface = false;
+            wake_pending_restart = false;
             continue;
         }
 
-        refresh_network(shared);
+        let net_restarted = refresh_network(shared);
+        if net_restarted {
+            wake_pending_restart = false;
+        }
+        if awaiting_iface {
+            if shared.bound_iface.lock().unwrap().is_none() && net_none_retries < 3 {
+                net_none_retries += 1;
+                override_wait = Some(Duration::from_secs(2));
+                continue;
+            }
+            awaiting_iface = false;
+            net_none_retries = 0;
+        }
 
         if reapply {
             let _g = shared.switch_lock.lock().unwrap();
@@ -353,29 +499,37 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
         }
 
         let cfg_gen = shared.config_gen.load(Ordering::SeqCst);
+        let net_gen = shared.net_gen.load(Ordering::SeqCst);
         let snap0 = shared.state.snapshot();
         let has_own = snap0.has_own();
         let has_udp = snap0.has_own_udp();
+        let has_proxy = snap0.has_proxy();
         let targets = shared.settings.lock().unwrap().check_targets.normalized();
-        if !has_own && !has_udp {
+        if !has_own && !has_udp && !has_proxy {
             continue;
         }
-        let (own, udp) = thread::scope(|s| {
-            let w = has_own.then(|| s.spawn(|| check_exit(ExitKind::Own, targets)));
-            let u = has_udp.then(|| s.spawn(|| check_exit(ExitKind::OwnUdp, targets)));
+        let proxy_chk_port = shared.proxy_check_port.load(Ordering::SeqCst);
+        let (own, udp, proxy) = thread::scope(|s| {
+            let w = has_own.then(|| s.spawn(|| check_exit(ExitKind::Own.check_port(), targets)));
+            let u = has_udp.then(|| s.spawn(|| check_exit(ExitKind::OwnUdp.check_port(), targets)));
+            let p = has_proxy.then(|| s.spawn(|| check_exit(proxy_chk_port, targets)));
             (
                 w.map(|h| h.join().unwrap()),
                 u.map(|h| h.join().unwrap()),
+                p.map(|h| h.join().unwrap()),
             )
         });
         let now = chrono::Local::now();
         let mut applied = false;
         shared.state.update(|s| {
-            if shared.config_gen.load(Ordering::SeqCst) != cfg_gen {
+            if shared.config_gen.load(Ordering::SeqCst) != cfg_gen
+                || shared.net_gen.load(Ordering::SeqCst) != net_gen
+            {
                 return;
             }
             s.own_check = own;
             s.own_udp_check = udp;
+            s.proxy_check = proxy;
             s.checked_at = Some(now);
             applied = true;
         });
@@ -383,10 +537,17 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             continue;
         }
 
+        if let Some(p_res) = proxy
+            && !p_res.good()
+        {
+            maybe_upgrade_auto_proxy(shared);
+        }
+
         let results: Vec<(ExitKind, ExitCheck)> = own
             .map(|o| (ExitKind::Own, o))
             .into_iter()
             .chain(udp.map(|o| (ExitKind::OwnUdp, o)))
+            .chain(proxy.map(|o| (ExitKind::Proxy, o)))
             .collect();
         if results.is_empty() {
             continue;
@@ -425,9 +586,39 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
 
         let snap = shared.state.snapshot();
         let good_now = |k: ExitKind| snap.check_of(k).is_some_and(|r| r.good());
-        if let Some(target) =
-            decide(snap.setting, snap.has_own(), snap.has_own_udp(), snap.current, &good_now, &c)
-            && (snap.current != Some(target) || shared.unconfirmed.load(Ordering::SeqCst))
+
+        if wake_pending_restart {
+            wake_pending_restart = false;
+            if let Some(cur) = snap.current
+                && !good_now(cur)
+                && let Some(sup) = shared.supervisor.get()
+            {
+                log("пробуждение: активный выход не отвечает, перезапускаю sing-box");
+                sup.restart();
+            }
+        }
+
+        if fast_confirm_once {
+            fast_confirm_once = false;
+            let configured_count =
+                usize::from(has_own) + usize::from(has_udp) + usize::from(has_proxy);
+            if configured_count > 1
+                && let Some(cur) = snap.current
+                && c.bad[idx(cur)] == 1
+            {
+                override_wait = Some(Duration::from_secs(3));
+            }
+        }
+
+        if let Some(target) = decide(
+            snap.setting,
+            snap.has_own(),
+            snap.has_own_udp(),
+            snap.has_proxy(),
+            snap.current,
+            &good_now,
+            &c,
+        ) && (snap.current != Some(target) || shared.unconfirmed.load(Ordering::SeqCst))
             && let Err(e) = switch_to(shared, target)
         {
             log(format!("не удалось переключить выход: {e}"));
@@ -439,38 +630,186 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
 mod decide_tests {
     use super::*;
 
-    fn cc(own_bad: u32, own_good: u32, udp_bad: u32, udp_good: u32) -> Counters {
-        Counters { bad: [own_bad, udp_bad], good: [own_good, udp_good] }
+    fn cc(
+        own_bad: u32,
+        own_good: u32,
+        udp_bad: u32,
+        udp_good: u32,
+        proxy_bad: u32,
+        proxy_good: u32,
+    ) -> Counters {
+        Counters {
+            bad: [own_bad, udp_bad, proxy_bad],
+            good: [own_good, udp_good, proxy_good],
+        }
     }
 
     #[test]
     fn no_servers_returns_none() {
         let all_ok = |_: ExitKind| true;
-        assert_eq!(decide(ExitSetting::Auto, false, false, None, &all_ok, &cc(0, 0, 0, 0)), None);
+        assert_eq!(
+            decide(
+                ExitSetting::Auto,
+                false,
+                false,
+                false,
+                None,
+                &all_ok,
+                &cc(0, 0, 0, 0, 0, 0)
+            ),
+            None
+        );
     }
 
     #[test]
-    fn auto_prefers_udp_then_tcp_and_returns() {
+    fn auto_prefers_udp_then_tcp_then_proxy_and_returns() {
         let all_ok = |_: ExitKind| true;
         let tcp_ok = |k: ExitKind| k == ExitKind::Own;
+        let proxy_ok = |k: ExitKind| k == ExitKind::Proxy;
         let none_ok = |_: ExitKind| false;
         let s = ExitSetting::Auto;
 
-        assert_eq!(decide(s, true, true, None, &all_ok, &cc(0, 0, 0, 0)), Some(ExitKind::OwnUdp));
-        assert_eq!(decide(s, true, true, Some(ExitKind::OwnUdp), &tcp_ok, &cc(0, 1, 1, 0)), Some(ExitKind::OwnUdp));
-        assert_eq!(decide(s, true, true, Some(ExitKind::OwnUdp), &tcp_ok, &cc(0, 1, 2, 0)), Some(ExitKind::Own));
-        assert_eq!(decide(s, true, true, Some(ExitKind::OwnUdp), &none_ok, &cc(5, 0, 5, 0)), Some(ExitKind::OwnUdp));
-        assert_eq!(decide(s, true, true, Some(ExitKind::Own), &all_ok, &cc(0, 3, 0, 1)), Some(ExitKind::Own));
-        assert_eq!(decide(s, true, true, Some(ExitKind::Own), &all_ok, &cc(0, 3, 0, 2)), Some(ExitKind::OwnUdp));
-        assert_eq!(decide(s, true, false, None, &all_ok, &cc(0, 0, 0, 0)), Some(ExitKind::Own));
+        assert_eq!(
+            decide(s, true, true, true, None, &all_ok, &cc(0, 0, 0, 0, 0, 0)),
+            Some(ExitKind::OwnUdp)
+        );
+        assert_eq!(
+            decide(
+                s,
+                true,
+                true,
+                true,
+                Some(ExitKind::OwnUdp),
+                &tcp_ok,
+                &cc(0, 1, 1, 0, 0, 1)
+            ),
+            Some(ExitKind::OwnUdp)
+        );
+        assert_eq!(
+            decide(
+                s,
+                true,
+                true,
+                true,
+                Some(ExitKind::OwnUdp),
+                &tcp_ok,
+                &cc(0, 1, 2, 0, 0, 1)
+            ),
+            Some(ExitKind::Own)
+        );
+        assert_eq!(
+            decide(
+                s,
+                true,
+                true,
+                true,
+                Some(ExitKind::OwnUdp),
+                &proxy_ok,
+                &cc(2, 0, 2, 0, 0, 1)
+            ),
+            Some(ExitKind::Proxy)
+        );
+        assert_eq!(
+            decide(
+                s,
+                true,
+                true,
+                true,
+                Some(ExitKind::OwnUdp),
+                &none_ok,
+                &cc(5, 0, 5, 0, 5, 0)
+            ),
+            Some(ExitKind::OwnUdp)
+        );
+        assert_eq!(
+            decide(
+                s,
+                true,
+                true,
+                true,
+                Some(ExitKind::Own),
+                &all_ok,
+                &cc(0, 3, 0, 1, 0, 1)
+            ),
+            Some(ExitKind::Own)
+        );
+        assert_eq!(
+            decide(
+                s,
+                true,
+                true,
+                true,
+                Some(ExitKind::Own),
+                &all_ok,
+                &cc(0, 3, 0, 2, 0, 1)
+            ),
+            Some(ExitKind::OwnUdp)
+        );
+        assert_eq!(
+            decide(
+                s,
+                false,
+                false,
+                true,
+                None,
+                &all_ok,
+                &cc(0, 0, 0, 0, 0, 0)
+            ),
+            Some(ExitKind::Proxy)
+        );
     }
 
     #[test]
-    fn explicit_udp_falls_back_to_primary() {
+    fn explicit_udp_and_proxy_fall_back_and_return() {
         let own_ok = |k: ExitKind| k == ExitKind::Own;
         let all_ok = |_: ExitKind| true;
-        let s = ExitSetting::OwnUdp;
-        assert_eq!(decide(s, true, true, Some(ExitKind::OwnUdp), &own_ok, &cc(0, 2, 2, 0)), Some(ExitKind::Own));
-        assert_eq!(decide(s, true, true, Some(ExitKind::Own), &all_ok, &cc(0, 2, 0, 2)), Some(ExitKind::OwnUdp));
+        assert_eq!(
+            decide(
+                ExitSetting::OwnUdp,
+                true,
+                true,
+                false,
+                Some(ExitKind::OwnUdp),
+                &own_ok,
+                &cc(0, 2, 2, 0, 0, 0)
+            ),
+            Some(ExitKind::Own)
+        );
+        assert_eq!(
+            decide(
+                ExitSetting::OwnUdp,
+                true,
+                true,
+                false,
+                Some(ExitKind::Own),
+                &all_ok,
+                &cc(0, 2, 0, 2, 0, 0)
+            ),
+            Some(ExitKind::OwnUdp)
+        );
+        assert_eq!(
+            decide(
+                ExitSetting::Proxy,
+                true,
+                false,
+                true,
+                Some(ExitKind::Proxy),
+                &own_ok,
+                &cc(0, 1, 0, 0, 2, 0)
+            ),
+            Some(ExitKind::Own)
+        );
+        assert_eq!(
+            decide(
+                ExitSetting::Proxy,
+                true,
+                true,
+                true,
+                Some(ExitKind::Own),
+                &all_ok,
+                &cc(0, 2, 0, 2, 0, 2)
+            ),
+            Some(ExitKind::Proxy)
+        );
     }
 }

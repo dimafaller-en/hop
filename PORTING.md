@@ -9,8 +9,10 @@
 - **`hop-core/src/` (Rust, edition 2024)** — переиспользуемое ядро без UI и ОС-специфики:
   - Парсеры ссылок: `hy2.rs`, `vless.rs`, `trojan.rs`.
   - Генератор конфигурации `sing-box`: `singbox_config.rs`.
-  - Настройки и валидация портов: `settings.rs`.
+  - Настройки, валидация портов и переносимые профили `.hop`: `settings.rs`, `profile.rs` (`HopProfile`, `ImportOutcome`).
   - Проверка выходов и автопереключение через Clash API: `checker.rs`.
+  - Прозрачный SNI-пересыльщик (`127.0.0.2:443`) для DNS-подмены: `sni.rs`.
+  - Фоновое обновление и проверка списка блокировки рекламы (`config/ads.srs`): `ads.rs`.
   - Логика PAC-файла (`proxy.pac`), состояние, пути и журнал: `pac.rs`, `state.rs`, `paths.rs` (`CorePaths`), `applog.rs`.
   - Оркестратор ядра и платформенные абстракции: `core.rs` (`Core` и трейты `Platform` / `SingBoxController`).
 - **`hop-core/tests/singbox_check.rs`** — интеграционный тест проверки сгенерированного конфига через `sing-box check`.
@@ -29,7 +31,10 @@
 | Генерация `sing-box.json` и списки доменов | `hop-core/src/singbox_config.rs` |
 | Интеграционная проверка конфига через `sing-box check` | `hop-core/tests/singbox_check.rs` |
 | Настройки, пресеты и валидация портов | `hop-core/src/settings.rs` |
+| Экспорт и импорт переносимых профилей `.hop` | `hop-core/src/profile.rs` |
 | Проверка выходов и Clash API (`PUT /proxies/{group}`) | `hop-core/src/checker.rs` |
+| SNI-пересыльщик для DNS-подмены (`127.0.0.2:443`) | `hop-core/src/sni.rs` |
+| Блокировка рекламы (`config/ads.srs`, `sing-geosite`) | `hop-core/src/ads.rs` |
 | Логика PAC-файла (`proxy.pac`) | `hop-core/src/pac.rs` |
 | Состояние, журнал и пути ядра (`CorePaths`) | `hop-core/src/state.rs`, `hop-core/src/applog.rs`, `hop-core/src/paths.rs` |
 | Ядро `Core` и трейты `Platform` / `SingBoxController` | `hop-core/src/core.rs` |
@@ -63,21 +68,22 @@ Hop управляет одним процессом `sing-box` (в проект
 | `1402` | Clash API (`external_controller` на `127.0.0.1:1402` с Bearer-секретом) | Clash API |
 | `1403` | Локальный PAC-сервер (`http://127.0.0.1:1403/proxy.pac`, если нужен на платформе) | HTTP-сервер приложения |
 | `1411` | Выделенный вход для проверки TCP-сервера (`Own`) | `mixed` на `127.0.0.1` |
+| `1412` | Выделенный вход для проверки стороннего прокси (`Proxy`, при занятости подбирается свободный порт) | `mixed` на `127.0.0.1` |
 | `1413` | Выделенный вход для проверки UDP-сервера (`OwnUdp`) | `mixed` на `127.0.0.1` |
 
-Порты `1402`, `1403`, `1411` и `1413` зарезервированы — пользователь не должен назначать их как `main_port` или `antigravity_port`.
+Порты `1402`, `1403`, `1411`, `1412` и `1413` зарезервированы — пользователь не должен назначать их как `main_port` или `antigravity_port`.
 
 ### Селекторы и маршрутизация
 
 - В `sing-box` создаются четыре `selector`-группы: `claude`, `codex`, `antigravity`, `custom`.
-- Доступные outbound-теги: `own-udp` (Hysteria2), `own` (VLESS/Trojan), `direct`.
+- Доступные outbound-теги: `own-udp` (Hysteria2), `own` (VLESS/Trojan), `proxy` (универсальный локальный HTTP/SOCKS-прокси стороннего VPN), `direct`.
 - Правила маршрутизации (`route.rules`):
   - Домены Anthropic (`anthropic.com`, `claude.ai`, `claude.com`, `claudeusercontent.com`, `clau.de`, `claude.site`) → `claude`.
   - Домены OpenAI (`openai.com`, `chatgpt.com`, `oaistatic.com`, `oaiusercontent.com`) → `codex`.
   - Домены Antigravity (`antigravity.google`, `antigravity.google.com`, `aicode.googleapis.com`, `businessaicode.googleapis.com`, `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `generativelanguage.googleapis.com`, а также общие Google-домены только для `inbound: antigravity`) → `antigravity`.
   - Выбранные пресеты (`gemini`, `dev_ai`, `design`) и `custom_domains` → `custom`.
   - Остальной трафик → `direct` (включая локальные/приватные адреса).
-- Входящие порты проверки `1411` и `1413` маршрутизируются напрямую в `own` и `own-udp` соответственно, чтобы проверять каждый выход независимо от текущего активного выбора.
+- Входящие порты проверки `1411`, `1412` и `1413` маршрутизируются напрямую в `own`, `proxy` и `own-udp` соответственно, чтобы проверять каждый выход независимо от текущего активного выбора.
 
 ## 4. Проверка выходов и автопереключение
 
@@ -92,8 +98,8 @@ Hop управляет одним процессом `sing-box` (в проект
    - HTTP `403` → выходной сервер в неподдерживаемой стране или заблокирован (`Blocked`).
    - Сетевая ошибка / таймаут → нет связи (`NoConnection`).
 3. **Автопереключение в режиме `auto`:**
-   - Приоритетный выход — UDP (`own-udp`), запасной — TCP (`own`).
-   - Если приоритетный выход не отвечает два цикла подряд, селекторы переключаются на запасной через Clash API без перезапуска `sing-box`:
+   - Приоритет выходов: UDP (`own-udp`) → TCP (`own`) → сторонний прокси (`proxy`).
+   - Если приоритетный выход не отвечает два цикла подряд, селекторы переключаются на следующий годный выход через Clash API без перезапуска `sing-box`:
      ```http
      PUT http://127.0.0.1:1402/proxies/{group}
      Authorization: Bearer <secret>
@@ -101,7 +107,8 @@ Hop управляет одним процессом `sing-box` (в проект
 
      {"name": "own"}
      ```
-   - Как только приоритетный выход снова начинает отвечать, селекторы возвращаются на `own-udp`.
+   - Как только более приоритетный выход снова начинает отвечать, селекторы возвращаются к нему.
+   - Для немедленной реакции на смену сети и пробуждение ОС платформенный слой вызывает `Core::notify_network_change()` и `Core::notify_wake()`.
 
 ## 5. Платформенные особенности при портировании
 
@@ -110,8 +117,9 @@ Hop управляет одним процессом `sing-box` (в проект
   - Для системного прокси — `networksetup -setautoproxyurl` (PAC) или `-setwebproxy` / `-setsecurewebproxy` для активных сетевых сервисов, с сохранением и восстановлением исходных настроек при выходе.
   - Для запуска `sing-box` в фоне — дочерний процесс приложения или `launchd` (`LaunchAgents`, как в `scripts/hop-unix.sh`).
 - **Linux:**
+  - Эталонный клиент поверх `hop-core` находится в `platforms/linux/` (пакет `hop-linux`, бинарник `hop`): терминальный TUI на `ratatui`, CLI, фоновый демон с IPC по Unix-сокету (`systemd --user` и fallback на `setsid` + PID/lock), системный прокси (`gsettings` / `~/.config/hop/proxy.env`), копирование в буфер обмена (`wl-copy` / `xclip` / `xsel` / `OSC 52`) и упаковка (`.tar.gz`, `.deb`, AUR `hop-bin`).
   - В окружениях рабочего стола системный прокси настраивается через `gsettings` (`org.gnome.system.proxy`) или через `HTTP_PROXY` / `HTTPS_PROXY` для CLI.
-  - Для трея — StatusNotifierItem (`libayatana-appindicator` / `ksni`).
+  - Для трея в GUI-клиенте — StatusNotifierItem (`libayatana-appindicator` / `ksni`).
 - **iOS и Android:**
   - Системный PAC для мобильных приложений ненадёжен — нужен `tun` inbound `sing-box` внутри `NEPacketTunnelProvider` (iOS `NetworkExtension`) или `VpnService` (Android).
   - Все правила `route` в `sing-box` при этом сохраняются: через `own-udp` / `own` идут только ИИ-домены, пресеты и `custom_domains`, а весь остальной трафик уходит в `direct` (с `auto_route` / исключением собственного процесса из VPN-туннеля).
@@ -139,9 +147,22 @@ Hop управляет одним процессом `sing-box` (в проект
     "anthropic": true,
     "openai": true,
     "antigravity": true
-  }
+  },
+  "ads_block": false,
+  "ads_allow": [
+    "metrika.yandex.ru",
+    "analytics.google.com",
+    "ads.vk.com",
+    "ads.yandex.ru"
+  ],
+  "dns_server": "common.dot.dns.yandex.net",
+  "dns_bootstrap": "77.88.8.8"
 }
 ```
+
+- `ads_block` — включение блокировки рекламы в локальном DNS `sing-box` по списку `config/ads.srs` (по умолчанию `false`).
+- `ads_allow` — список суффиксов доменов-исключений, которые не блокируются при активной антирекламе.
+- `dns_server` и `dns_bootstrap` — опциональные поля для переопределения DoH-сервера и его bootstrap IP (если не заданы, используются `common.dot.dns.yandex.net` и `77.88.8.8`).
 
 ## 7. Формат `config/servers.json`
 
@@ -159,3 +180,13 @@ Hop управляет одним процессом `sing-box` (в проект
   }
 }
 ```
+
+## 8. Переносимый профиль `.hop`
+
+Для переноса конфигурации между Windows и Linux используется единый JSON-формат `.hop` (`hop-core/src/profile.rs`):
+
+- Заголовок: `"format": "hop-config"`, `"version": 1`, опциональный `"exported_at"` (RFC 3339).
+- `"settings"` — структура `Settings` (порты, пресеты, `custom_domains`, `ads_allow`, `check_targets`, `ads_block`, `system_proxy`, `exit`).
+- `"servers"` (опционально) — `Servers` (`own`, `own_udp`, `proxy`). Если поле отсутствует, при импорте текущие серверы сохраняются. На Unix файл записывается атомарно с правами `0o600`.
+- **Windows:** кнопки **«Экспорт…»** и **«Импорт…»** в окне настроек (`Core::export_profile_to`, `Core::import_profile_from`).
+- **Linux:** команды `hop export <файл.hop> [--no-servers]` и `hop import <файл.hop>` (работают как через IPC работающего демона `export_profile` / `import_profile`, так и оффлайн), а также действия `[e]` и `[i]` на экране настроек TUI.

@@ -7,6 +7,7 @@ use std::process::Command;
 
 use hop_core::CorePaths;
 use hop_core::paths::SING_BOX_BIN_NAME;
+use hop_core::proxy_link::ProxyLink;
 use hop_core::singbox_config::{
     DEFAULT_ANTIGRAVITY_PORT, DEFAULT_MAIN_PORT, Options, build, build_for_paths, write_and_check,
 };
@@ -73,26 +74,39 @@ fn generated_config_passes_singbox_check() {
     let own_grpc = TcpLink::parse(VLESS_GRPC).unwrap();
     let own_tr = TcpLink::parse(TROJAN_WS).unwrap();
     let udp = hop_core::hy2::parse(HY2_LINK).unwrap();
+    let proxy_http = ProxyLink::parse("http://127.0.0.1:7890").unwrap();
+    let proxy_socks = ProxyLink::parse("socks5://127.0.0.1:10808").unwrap();
     let custom = vec!["cursor.sh".to_string(), "copilot.github.com".to_string()];
 
     let cases = [
-        ("empty", None, None, None, &[][..]),
-        ("vless-reality", Some(&own_r), None, Some(ExitKind::Own), &[][..]),
-        ("vless-ws", Some(&own_ws), None, Some(ExitKind::Own), &custom[..]),
-        ("vless-grpc", Some(&own_grpc), None, Some(ExitKind::Own), &custom[..]),
-        ("trojan-ws-and-udp", Some(&own_tr), Some(&udp), Some(ExitKind::OwnUdp), &custom[..]),
+        ("empty", None, None, None, None, &[][..], false, false),
+        ("vless-reality", Some(&own_r), None, None, Some(ExitKind::Own), &[][..], false, false),
+        ("vless-ws", Some(&own_ws), None, None, Some(ExitKind::Own), &custom[..], false, false),
+        ("vless-grpc", Some(&own_grpc), None, None, Some(ExitKind::Own), &custom[..], false, false),
+        ("trojan-ws-and-udp", Some(&own_tr), Some(&udp), None, Some(ExitKind::OwnUdp), &custom[..], false, false),
+        ("proxy-http", None, None, Some(&proxy_http), Some(ExitKind::Proxy), &custom[..], false, false),
+        ("proxy-socks5-with-own", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], false, false),
+        ("dns-in-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, true),
+        ("dns-in-no-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, false),
     ];
 
-    for (name, o, u, def, domains) in cases {
+    for (name, o, u, p, def, domains, dns_in, dns_redirect) in cases {
         let cfg = build(&Options {
             own: o,
             own_udp: u,
+            proxy: p,
+            proxy_check_port: None,
             default_exit: def,
             secret: "abc",
-            bind_interface: if o.is_some() || u.is_some() { Some("Wi-Fi") } else { None },
+            bind_interface: if o.is_some() || u.is_some() || p.is_some() { Some("Wi-Fi") } else { None },
             main_port: DEFAULT_MAIN_PORT,
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             custom_domains: domains,
+            ads: None,
+            dns_in,
+            dns_redirect,
+            dns_server: None,
+            dns_bootstrap: None,
         });
         let file = tmp.join(format!("{name}.json"));
         std::fs::write(&file, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
@@ -109,6 +123,61 @@ fn generated_config_passes_singbox_check() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    // Проверка конфига с скомпилированным .srs rule-set.
+    let srs_src = tmp.join("ads-src.json");
+    let srs_bin = tmp.join("ads.srs");
+    std::fs::write(
+        &srs_src,
+        r#"{"version": 2, "rules": [{"domain_suffix": ["ads.example.com"]}]}"#,
+    )
+    .unwrap();
+    let compile_out = Command::new(&exe)
+        .args(["rule-set", "compile", "--output"])
+        .arg(&srs_bin)
+        .arg(&srs_src)
+        .output()
+        .unwrap();
+    assert!(
+        compile_out.status.success(),
+        "rule-set compile: {}{}",
+        String::from_utf8_lossy(&compile_out.stdout),
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+    let srs_str = srs_bin.to_string_lossy().replace('\\', "/");
+    let allow = vec!["metrika.yandex.ru".to_string()];
+    let cfg_ads = build(&Options {
+        own: Some(&own_r),
+        own_udp: None,
+        proxy: None,
+        proxy_check_port: None,
+        default_exit: Some(ExitKind::Own),
+        secret: "abc",
+        bind_interface: None,
+        main_port: DEFAULT_MAIN_PORT,
+        antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
+        custom_domains: &custom,
+        ads: Some((&srs_str, &allow)),
+        dns_in: true,
+        dns_redirect: true,
+        dns_server: Some("dns.google/dns-query"),
+        dns_bootstrap: Some("8.8.8.8"),
+    });
+    let ads_cfg_file = tmp.join("dns-ads.json");
+    std::fs::write(&ads_cfg_file, serde_json::to_string_pretty(&cfg_ads).unwrap()).unwrap();
+    let ads_check = Command::new(&exe)
+        .args(["check", "-c"])
+        .arg(&ads_cfg_file)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        ads_check.status.success(),
+        "dns-ads: {}{}",
+        String::from_utf8_lossy(&ads_check.stdout),
+        String::from_utf8_lossy(&ads_check.stderr)
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -135,12 +204,19 @@ fn write_and_check_supports_relative_paths_and_custom_logs_dir() {
         &Options {
             own: Some(&own),
             own_udp: None,
+            proxy: None,
+            proxy_check_port: None,
             default_exit: Some(ExitKind::Own),
             secret: "abc",
             bind_interface: None,
             main_port: DEFAULT_MAIN_PORT,
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             custom_domains: &[],
+            ads: None,
+            dns_in: false,
+            dns_redirect: false,
+            dns_server: None,
+            dns_bootstrap: None,
         },
         &paths,
     )

@@ -1,9 +1,11 @@
 //! Окно «Настройки Hop»: серверы (UDP Hysteria2 / TCP VLESS или Trojan),
 //! пресеты доменов, свои домены, цели проверки и порты.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use hop_core::profile::ImportOutcome;
 use hop_core::settings::{CheckTargets, DomainPresets, parse_custom_domains};
 use hop_core::{Core, UserConfig};
 use windows::Win32::Foundation::{
@@ -16,11 +18,15 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 
 const OPENING: isize = -1;
 static HWND_OPEN: AtomicIsize = AtomicIsize::new(0);
@@ -35,14 +41,22 @@ const ID_DOMAINS: i32 = 105;
 const ID_MAIN_PORT: i32 = 106;
 const ID_AG_PORT: i32 = 107;
 const ID_ERROR: i32 = 108;
+const ID_ADS_ALLOW: i32 = 109;
 const ID_PRESET_GEMINI: i32 = 110;
 const ID_PRESET_DEV: i32 = 111;
 const ID_PRESET_DESIGN: i32 = 112;
 const ID_CHK_ANTHROPIC: i32 = 113;
 const ID_CHK_OPENAI: i32 = 114;
 const ID_CHK_AG: i32 = 115;
+const ID_PROXY: i32 = 116;
+const ID_DETECT_PROXY: i32 = 117;
+const ID_CLEAR_PROXY: i32 = 118;
+const ID_IMPORT: i32 = 119;
+const ID_EXPORT: i32 = 120;
 const WM_RESULT: u32 = WM_APP + 1;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
+const WM_DETECT_RESULT: u32 = WM_APP + 3;
+const WM_IMPORT_RESULT: u32 = WM_APP + 4;
 
 const BM_GETCHECK_MSG: u32 = 0x00F0;
 const BM_SETCHECK_MSG: u32 = 0x00F1;
@@ -53,24 +67,121 @@ struct Ctx {
     clear_own: HWND,
     udp: HWND,
     clear_udp: HWND,
+    proxy: HWND,
+    detect_proxy: HWND,
+    clear_proxy: HWND,
     preset_gemini: HWND,
     preset_dev: HWND,
     preset_design: HWND,
     domains: HWND,
+    ads_allow: HWND,
     chk_anthropic: HWND,
     chk_openai: HWND,
     chk_ag: HWND,
     main_port: HWND,
     ag_port: HWND,
     err: HWND,
+    import_btn: HWND,
+    export_btn: HWND,
     save: HWND,
     cancel: HWND,
     saving: bool,
+    detecting: bool,
+    detect_snapshot: String,
     pending_result: Arc<Mutex<Option<Result<(), String>>>>,
+    pending_detect: Arc<Mutex<Option<(Option<String>, String)>>>,
+    pending_import: Arc<Mutex<Option<Result<ImportOutcome, String>>>>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn hop_filter_wide() -> Vec<u16> {
+    "Файлы Hop (*.hop)\0*.hop\0Все файлы (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect()
+}
+
+unsafe fn pick_hop_open(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let mut buf = vec![0u16; 4096];
+        let filter = hop_filter_wide();
+        let title = wide("Импорт настроек Hop");
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: owner,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            nFilterIndex: 1,
+            lpstrFile: PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            lpstrDefExt: w!("hop"),
+            ..Default::default()
+        };
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn pick_hop_save(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let mut buf = vec![0u16; 4096];
+        let def_name = wide("hop-config.hop");
+        buf[..def_name.len()].copy_from_slice(&def_name);
+        let filter = hop_filter_wide();
+        let title = wide("Экспорт настроек Hop");
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: owner,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            nFilterIndex: 1,
+            lpstrFile: PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            lpstrDefExt: w!("hop"),
+            ..Default::default()
+        };
+        if GetSaveFileNameW(&mut ofn).as_bool() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn reload_form_fields(c: &Ctx, cfg: &UserConfig) {
+    unsafe {
+        set_text(c.udp, &cfg.udp_link);
+        set_text(c.own, &cfg.own_link);
+        set_text(c.proxy, &cfg.proxy_link);
+        set_text(c.domains, &cfg.custom_domains.join("\r\n"));
+        set_text(c.ads_allow, &cfg.ads_allow.join("\r\n"));
+        set_text(c.main_port, &cfg.main_port.to_string());
+        set_text(c.ag_port, &cfg.antigravity_port.to_string());
+        for (h, on) in [
+            (c.preset_gemini, cfg.presets.gemini),
+            (c.preset_dev, cfg.presets.dev_ai),
+            (c.preset_design, cfg.presets.design),
+            (c.chk_anthropic, cfg.check_targets.anthropic),
+            (c.chk_openai, cfg.check_targets.openai),
+            (c.chk_ag, cfg.check_targets.antigravity),
+        ] {
+            SendMessageW(
+                h,
+                BM_SETCHECK_MSG,
+                Some(WPARAM(usize::from(on))),
+                Some(LPARAM(0)),
+            );
+        }
+    }
 }
 
 struct OpenGuard(isize);
@@ -205,15 +316,21 @@ unsafe fn set_controls_enabled(c: &Ctx, on: bool) {
             c.clear_own,
             c.udp,
             c.clear_udp,
+            c.proxy,
+            c.detect_proxy,
+            c.clear_proxy,
             c.preset_gemini,
             c.preset_dev,
             c.preset_design,
             c.domains,
+            c.ads_allow,
             c.chk_anthropic,
             c.chk_openai,
             c.chk_ag,
             c.main_port,
             c.ag_port,
+            c.import_btn,
+            c.export_btn,
             c.save,
             c.cancel,
         ] {
@@ -301,7 +418,7 @@ unsafe fn run(core: Arc<Core>, guard: &mut OpenGuard) -> windows::core::Result<(
             left: 0,
             top: 0,
             right: 520,
-            bottom: 478,
+            bottom: 628,
         };
         AdjustWindowRectEx(&mut r, style, false, ex)?;
         let (ww, wh) = (r.right - r.left, r.bottom - r.top);
@@ -312,20 +429,30 @@ unsafe fn run(core: Arc<Core>, guard: &mut OpenGuard) -> windows::core::Result<(
             clear_own: HWND::default(),
             udp: HWND::default(),
             clear_udp: HWND::default(),
+            proxy: HWND::default(),
+            detect_proxy: HWND::default(),
+            clear_proxy: HWND::default(),
             preset_gemini: HWND::default(),
             preset_dev: HWND::default(),
             preset_design: HWND::default(),
             domains: HWND::default(),
+            ads_allow: HWND::default(),
             chk_anthropic: HWND::default(),
             chk_openai: HWND::default(),
             chk_ag: HWND::default(),
             main_port: HWND::default(),
             ag_port: HWND::default(),
             err: HWND::default(),
+            import_btn: HWND::default(),
+            export_btn: HWND::default(),
             save: HWND::default(),
             cancel: HWND::default(),
             saving: false,
+            detecting: false,
+            detect_snapshot: String::new(),
             pending_result: Arc::new(Mutex::new(None)),
+            pending_detect: Arc::new(Mutex::new(None)),
+            pending_import: Arc::new(Mutex::new(None)),
         });
         let title = wide("Настройки Hop");
         let hwnd = CreateWindowExW(
@@ -365,13 +492,21 @@ unsafe fn run(core: Arc<Core>, guard: &mut OpenGuard) -> windows::core::Result<(
                 let vk = msg.wParam.0 as u16;
                 if vk == VK_RETURN.0 {
                     let focus = GetFocus();
-                    if focus != ctx.domains {
+                    if focus != ctx.domains && focus != ctx.ads_allow {
                         let id = if focus == ctx.cancel {
                             ID_CANCEL
                         } else if focus == ctx.clear_own {
                             ID_CLEAR_OWN
                         } else if focus == ctx.clear_udp {
                             ID_CLEAR_UDP
+                        } else if focus == ctx.detect_proxy {
+                            ID_DETECT_PROXY
+                        } else if focus == ctx.clear_proxy {
+                            ID_CLEAR_PROXY
+                        } else if focus == ctx.import_btn {
+                            ID_IMPORT
+                        } else if focus == ctx.export_btn {
+                            ID_EXPORT
                         } else {
                             ID_SAVE
                         };
@@ -410,6 +545,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
                 let current = c.core.current_config();
                 let domains_str = current.custom_domains.join("\r\n");
+                let ads_str = current.ads_allow.join("\r\n");
 
                 child(
                     hwnd,
@@ -470,31 +606,68 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 child(
                     hwnd,
                     w!("STATIC"),
+                    "Сторонний VPN — запасной прокси (http://…, socks5://… или порт):",
+                    0,
+                    0,
+                    (16, 126, 488, 18),
+                    208,
+                );
+                c.proxy = child(
+                    hwnd,
+                    w!("EDIT"),
+                    &current.proxy_link,
+                    WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+                    WS_EX_CLIENTEDGE.0,
+                    (16, 148, 312, 24),
+                    ID_PROXY,
+                );
+                c.detect_proxy = child(
+                    hwnd,
+                    w!("BUTTON"),
+                    "Найти",
+                    WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+                    0,
+                    (336, 147, 80, 26),
+                    ID_DETECT_PROXY,
+                );
+                c.clear_proxy = child(
+                    hwnd,
+                    w!("BUTTON"),
+                    "Очистить",
+                    WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+                    0,
+                    (424, 147, 80, 26),
+                    ID_CLEAR_PROXY,
+                );
+
+                child(
+                    hwnd,
+                    w!("STATIC"),
                     "Дополнительные пресеты доменов:",
                     0,
                     0,
-                    (16, 128, 488, 18),
+                    (16, 184, 488, 18),
                     202,
                 );
                 c.preset_gemini = checkbox(
                     hwnd,
                     "Gemini / AI Studio",
                     current.presets.gemini,
-                    (16, 150, 152, 20),
+                    (16, 206, 152, 20),
                     ID_PRESET_GEMINI,
                 );
                 c.preset_dev = checkbox(
                     hwnd,
                     "Cursor / Copilot",
                     current.presets.dev_ai,
-                    (176, 150, 150, 20),
+                    (176, 206, 150, 20),
                     ID_PRESET_DEV,
                 );
                 c.preset_design = checkbox(
                     hwnd,
                     "Figma / Notion",
                     current.presets.design,
-                    (334, 150, 150, 20),
+                    (334, 206, 150, 20),
                     ID_PRESET_DESIGN,
                 );
 
@@ -504,7 +677,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     "Свои домены (по одному на строку):",
                     0,
                     0,
-                    (16, 180, 488, 18),
+                    (16, 236, 488, 18),
                     203,
                 );
                 c.domains = child(
@@ -515,8 +688,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         | WS_VSCROLL.0
                         | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
                     WS_EX_CLIENTEDGE.0,
-                    (16, 202, 488, 86),
+                    (16, 258, 488, 74),
                     ID_DOMAINS,
+                );
+
+                child(
+                    hwnd,
+                    w!("STATIC"),
+                    "Исключения антирекламы — не блокировать (по одному домену на строку):",
+                    0,
+                    0,
+                    (16, 342, 488, 18),
+                    207,
+                );
+                c.ads_allow = child(
+                    hwnd,
+                    w!("EDIT"),
+                    &ads_str,
+                    WS_TABSTOP.0
+                        | WS_VSCROLL.0
+                        | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+                    WS_EX_CLIENTEDGE.0,
+                    (16, 364, 488, 74),
+                    ID_ADS_ALLOW,
                 );
 
                 child(
@@ -525,61 +719,79 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     "Проверять доступность (для статуса в трее и автопереключения):",
                     0,
                     0,
-                    (16, 300, 488, 18),
+                    (16, 450, 488, 18),
                     204,
                 );
                 c.chk_anthropic = checkbox(
                     hwnd,
                     "Anthropic",
                     current.check_targets.anthropic,
-                    (16, 322, 120, 20),
+                    (16, 472, 120, 20),
                     ID_CHK_ANTHROPIC,
                 );
                 c.chk_openai = checkbox(
                     hwnd,
                     "OpenAI",
                     current.check_targets.openai,
-                    (146, 322, 110, 20),
+                    (146, 472, 110, 20),
                     ID_CHK_OPENAI,
                 );
                 c.chk_ag = checkbox(
                     hwnd,
                     "Antigravity",
                     current.check_targets.antigravity,
-                    (266, 322, 130, 20),
+                    (266, 472, 130, 20),
                     ID_CHK_AG,
                 );
 
-                child(hwnd, w!("STATIC"), "Основной порт:", 0, 0, (16, 358, 102, 20), 205);
+                child(hwnd, w!("STATIC"), "Основной порт:", 0, 0, (16, 508, 102, 20), 205);
                 c.main_port = child(
                     hwnd,
                     w!("EDIT"),
                     &current.main_port.to_string(),
                     WS_TABSTOP.0 | ES_NUMBER as u32,
                     WS_EX_CLIENTEDGE.0,
-                    (120, 354, 72, 24),
+                    (120, 504, 72, 24),
                     ID_MAIN_PORT,
                 );
-                child(hwnd, w!("STATIC"), "Порт Antigravity:", 0, 0, (224, 358, 108, 20), 206);
+                child(hwnd, w!("STATIC"), "Порт Antigravity:", 0, 0, (224, 508, 108, 20), 206);
                 c.ag_port = child(
                     hwnd,
                     w!("EDIT"),
                     &current.antigravity_port.to_string(),
                     WS_TABSTOP.0 | ES_NUMBER as u32,
                     WS_EX_CLIENTEDGE.0,
-                    (334, 354, 72, 24),
+                    (334, 504, 72, 24),
                     ID_AG_PORT,
                 );
 
-                c.err = child(hwnd, w!("STATIC"), "", 0, 0, (16, 392, 488, 34), ID_ERROR);
+                c.err = child(hwnd, w!("STATIC"), "", 0, 0, (16, 542, 488, 34), ID_ERROR);
 
+                c.import_btn = child(
+                    hwnd,
+                    w!("BUTTON"),
+                    "Импорт…",
+                    WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+                    0,
+                    (16, 584, 96, 28),
+                    ID_IMPORT,
+                );
+                c.export_btn = child(
+                    hwnd,
+                    w!("BUTTON"),
+                    "Экспорт…",
+                    WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+                    0,
+                    (120, 584, 96, 28),
+                    ID_EXPORT,
+                );
                 c.save = child(
                     hwnd,
                     w!("BUTTON"),
                     "Сохранить",
                     WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
                     0,
-                    (320, 434, 88, 28),
+                    (320, 584, 88, 28),
                     ID_SAVE,
                 );
                 c.cancel = child(
@@ -588,7 +800,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     "Отмена",
                     WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
                     0,
-                    (416, 434, 88, 28),
+                    (416, 584, 88, 28),
                     ID_CANCEL,
                 );
                 LRESULT(0)
@@ -608,9 +820,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let id = (wp.0 & 0xffff) as i32;
                 let (
                     saving,
+                    detecting,
                     own_h,
                     udp_h,
+                    proxy_h,
+                    detect_h,
                     domains_h,
+                    ads_h,
                     main_p_h,
                     ag_p_h,
                     pg_h,
@@ -624,9 +840,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ) = match ctx(hwnd) {
                     Some(c) => (
                         c.saving,
+                        c.detecting,
                         c.own,
                         c.udp,
+                        c.proxy,
+                        c.detect_proxy,
                         c.domains,
+                        c.ads_allow,
                         c.main_port,
                         c.ag_port,
                         c.preset_gemini,
@@ -653,9 +873,100 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     set_text(udp_h, "");
                     set_text(err_h, "");
                     let _ = SetFocus(Some(udp_h));
+                } else if id == ID_CLEAR_PROXY {
+                    set_text(proxy_h, "");
+                    set_text(err_h, "");
+                    let _ = SetFocus(Some(proxy_h));
+                } else if id == ID_EXPORT {
+                    let core = match ctx(hwnd) {
+                        Some(c) => c.core.clone(),
+                        None => return LRESULT(0),
+                    };
+                    let cur = core.current_config();
+                    let has_servers = !cur.own_link.trim().is_empty()
+                        || !cur.udp_link.trim().is_empty()
+                        || !cur.proxy_link.trim().is_empty();
+                    let include_servers = if has_servers {
+                        let choice = MessageBoxW(
+                            Some(hwnd),
+                            w!("Включить ссылки на серверы в файл .hop?\n\nДа — полный профиль (содержит ключи серверов).\nНет — только настройки, пресеты и домены."),
+                            w!("Экспорт настроек Hop"),
+                            MB_YESNOCANCEL | MB_ICONQUESTION,
+                        );
+                        if choice == IDCANCEL {
+                            return LRESULT(0);
+                        }
+                        choice == IDYES
+                    } else {
+                        false
+                    };
+                    if let Some(path) = pick_hop_save(hwnd) {
+                        match core.export_profile_to(&path, include_servers) {
+                            Ok(()) => set_text(err_h, &format!("Профиль сохранён: {}", path.display())),
+                            Err(e) => set_text(err_h, &e.to_string()),
+                        }
+                    }
+                } else if id == ID_IMPORT {
+                    if let Some(path) = pick_hop_open(hwnd) {
+                        let (core, pending_import) = match ctx(hwnd) {
+                            Some(c) => {
+                                c.saving = true;
+                                set_controls_enabled(c, false);
+                                (c.core.clone(), c.pending_import.clone())
+                            }
+                            None => return LRESULT(0),
+                        };
+                        set_text(err_h, "Импортирую профиль .hop…");
+                        let h = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let res = core.import_profile_from(&path).map_err(|e| e.to_string());
+                            *pending_import.lock().unwrap() = Some(res);
+                            let hw = HWND(h as *mut _);
+                            let _ = PostMessageW(Some(hw), WM_IMPORT_RESULT, WPARAM(0), LPARAM(0));
+                        });
+                    }
+                } else if id == ID_DETECT_PROXY && !detecting && IsWindowEnabled(detect_h).as_bool() {
+                    let snapshot = get_text(proxy_h);
+                    let (core, pending_detect) = {
+                        let Some(c) = ctx(hwnd) else { return LRESULT(0) };
+                        c.detecting = true;
+                        c.detect_snapshot = snapshot;
+                        let _ = EnableWindow(c.detect_proxy, false);
+                        (c.core.clone(), c.pending_detect.clone())
+                    };
+                    set_text(err_h, "Ищу локальный прокси…");
+                    let h = hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let found = core.detect_local_proxies();
+                        let best = found
+                            .iter()
+                            .find(|p| !p.needs_auth)
+                            .or_else(|| found.first());
+                        let outcome = match best {
+                            Some(p) if p.needs_auth => {
+                                let url = p.to_link();
+                                let msg = format!("Найден прокси {url} (нужен пароль)");
+                                (Some(url), msg)
+                            }
+                            Some(p) => {
+                                let url = p.to_link();
+                                let msg = format!("Найден локальный прокси: {url}");
+                                (Some(url), msg)
+                            }
+                            None => (
+                                None,
+                                "Локальный прокси не найден — введите адрес или порт вручную"
+                                    .to_string(),
+                            ),
+                        };
+                        *pending_detect.lock().unwrap() = Some(outcome);
+                        let hw = HWND(h as *mut _);
+                        let _ = PostMessageW(Some(hw), WM_DETECT_RESULT, WPARAM(0), LPARAM(0));
+                    });
                 } else if id == ID_SAVE && IsWindowEnabled(save_h).as_bool() {
                     let own_link = get_text(own_h);
                     let udp_link = get_text(udp_h);
+                    let proxy_link = get_text(proxy_h);
                     let raw_domains = get_text(domains_h);
                     let main_port: u16 = match get_text(main_p_h).trim().parse() {
                         Ok(p) => p,
@@ -675,6 +986,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         Ok(d) => d,
                         Err(e) => {
                             set_text(err_h, &e.to_string());
+                            return LRESULT(0);
+                        }
+                    };
+                    let ads_allow = match parse_custom_domains(&get_text(ads_h)) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            set_text(err_h, &format!("Исключения рекламы: {e}"));
                             return LRESULT(0);
                         }
                     };
@@ -704,8 +1022,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let cfg = UserConfig {
                         own_link,
                         udp_link,
+                        proxy_link,
                         presets,
                         custom_domains,
+                        ads_allow,
                         check_targets,
                         main_port,
                         antigravity_port,
@@ -742,6 +1062,55 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         set_text(err_h, &e);
                         let _ = SetFocus(Some(udp_h));
                     }
+                }
+                LRESULT(0)
+            }
+            WM_IMPORT_RESULT => {
+                if let Some(c) = ctx(hwnd) {
+                    let Some(res) = c.pending_import.lock().unwrap().take() else {
+                        return LRESULT(0);
+                    };
+                    c.saving = false;
+                    set_controls_enabled(c, true);
+                    match res {
+                        Ok(outcome) => {
+                            let cfg = c.core.current_config();
+                            reload_form_fields(c, &cfg);
+                            let msg = if outcome.servers_imported {
+                                "Профиль .hop импортирован и применён"
+                            } else {
+                                "Настройки из .hop импортированы (текущие серверы сохранены)"
+                            };
+                            set_text(c.err, msg);
+                        }
+                        Err(e) => {
+                            set_text(c.err, &e);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_DETECT_RESULT => {
+                let (outcome, proxy_h, err_h, snapshot) = match ctx(hwnd) {
+                    Some(c) => {
+                        let Some(outcome) = c.pending_detect.lock().unwrap().take() else {
+                            return LRESULT(0);
+                        };
+                        c.detecting = false;
+                        if !c.saving {
+                            let _ = EnableWindow(c.detect_proxy, true);
+                        }
+                        (outcome, c.proxy, c.err, std::mem::take(&mut c.detect_snapshot))
+                    }
+                    None => return LRESULT(0),
+                };
+                if let Some(url) = outcome.0 {
+                    if get_text(proxy_h) == snapshot {
+                        set_text(proxy_h, &url);
+                        set_text(err_h, &outcome.1);
+                    }
+                } else {
+                    set_text(err_h, &outcome.1);
                 }
                 LRESULT(0)
             }

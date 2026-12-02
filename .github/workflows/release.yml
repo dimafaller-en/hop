@@ -1,4 +1,4 @@
-name: Build and Release Hop (Windows x64)
+name: Build and Release Hop
 
 on:
   push:
@@ -12,9 +12,11 @@ permissions:
 env:
   SING_BOX_VERSION: "1.14.4"
   SING_BOX_EXE_SHA256: "8F30682EE198855440D2A7FE070D5D3653793B2D01BB8C85EEA88F93BBE7C8B9"
+  SING_BOX_LINUX_TAR_SHA256: "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968"
 
 jobs:
   build:
+    name: Build Windows x64
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -99,12 +101,124 @@ jobs:
             dist/Hop-Windows-x64.zip
             dist/SHA256SUMS.txt
 
+  build-linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download and verify sing-box
+        run: |
+          set -euo pipefail
+          ver="$SING_BOX_VERSION"
+          url="https://github.com/SagerNet/sing-box/releases/download/v${ver}/sing-box-${ver}-linux-amd64.tar.gz"
+          tgz="${RUNNER_TEMP}/sing-box.tar.gz"
+          ext="${RUNNER_TEMP}/sing-box-extract"
+          curl -fsSL "$url" -o "$tgz"
+          echo "${SING_BOX_LINUX_TAR_SHA256}  ${tgz}" | sha256sum -c -
+          mkdir -p "$ext" "${RUNNER_TEMP}/sing-box/bin"
+          tar -xzf "$tgz" -C "$ext"
+          cp "$ext"/sing-box-*/sing-box "${RUNNER_TEMP}/sing-box/bin/sing-box"
+          chmod +x "${RUNNER_TEMP}/sing-box/bin/sing-box"
+          "${RUNNER_TEMP}/sing-box/bin/sing-box" version
+
+      - name: Run hop-linux tests
+        env:
+          HOP_HOME: ${{ runner.temp }}/sing-box
+          HOP_REQUIRE_SING_BOX: "1"
+        run: cargo test -p hop-linux --locked
+
+      - name: Build hop-linux release binary
+        run: cargo build --release -p hop-linux --locked
+
+      - name: Verify hop binary
+        run: |
+          set -euo pipefail
+          ./target/release/hop --version
+          ./target/release/hop --help
+
+      - name: Pack Linux tar.gz and deb
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver=$(grep -m1 '^version = ' platforms/linux/Cargo.toml | cut -d'"' -f2)
+          fi
+
+          mkdir -p dist-linux
+          stage_root="${RUNNER_TEMP}/hop-linux-stage"
+          stage="${stage_root}/Hop-Linux-x86_64"
+          rm -rf "$stage_root"
+          mkdir -p "$stage"
+
+          cp target/release/hop "$stage/hop"
+          chmod 755 "$stage/hop"
+          cp platforms/linux/packaging/hop.desktop "$stage/hop.desktop"
+          cp app/assets/mascot.png "$stage/hop.png"
+          cp platforms/linux/packaging/install.sh "$stage/install.sh"
+          cp LICENSE "$stage/LICENSE"
+          cp README.md "$stage/README.md"
+          sed -i 's/\r$//' "$stage/install.sh" "$stage/hop.desktop"
+          chmod 755 "$stage/install.sh"
+          chmod 644 "$stage/hop.desktop" "$stage/hop.png" "$stage/LICENSE" "$stage/README.md"
+
+          tar -C "$stage_root" -czf dist-linux/Hop-Linux-x86_64.tar.gz Hop-Linux-x86_64
+
+          verify_dir="${RUNNER_TEMP}/hop-linux-verify"
+          rm -rf "$verify_dir"
+          mkdir -p "$verify_dir"
+          tar -xzf dist-linux/Hop-Linux-x86_64.tar.gz -C "$verify_dir"
+          "${verify_dir}/Hop-Linux-x86_64/hop" --version
+
+          bash platforms/linux/packaging/build-deb.sh "$ver" target/release/hop dist-linux
+          dpkg-deb --info "dist-linux/hop_${ver}_amd64.deb"
+          dpkg-deb --contents "dist-linux/hop_${ver}_amd64.deb"
+          ls -lh dist-linux
+
+      - name: Upload Linux workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hop-Linux-x86_64
+          path: |
+            dist-linux/Hop-Linux-x86_64.tar.gz
+            dist-linux/hop_*_amd64.deb
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Hop-Windows-x64
+          path: release-assets
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Hop-Linux-x86_64
+          path: release-assets
+
+      - name: Compute unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          sha256sum Hop-Setup-x64.exe Hop-Windows-x64.zip Hop-Linux-x86_64.tar.gz hop_*_amd64.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            dist/Hop-Setup-x64.exe
-            dist/Hop-Windows-x64.zip
-            dist/SHA256SUMS.txt
+          files: release-assets/*

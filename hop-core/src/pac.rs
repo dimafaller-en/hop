@@ -1,5 +1,6 @@
 //! PAC-сервер: http://127.0.0.1:1403/proxy.pac. Выбирает прокси для ИИ и пользовательских доменов.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,35 +9,46 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::applog::log;
-use crate::singbox_config::{ANTHROPIC, ANTIGRAVITY_API, ANTIGRAVITY_SUFFIXES, OPENAI};
+use crate::singbox_config::{
+    ANTHROPIC, ANTIGRAVITY_DIRECT_GOOGLEAPIS, ANTIGRAVITY_SUFFIXES, OPENAI,
+    antigravity_exact_hosts,
+};
 
 pub const PORT_PAC: u16 = 1403;
 pub const PAC_URL: &str = "http://127.0.0.1:1403/proxy.pac";
 
-pub fn pac_text(main_port: u16, custom_domains: &[String]) -> String {
+pub fn pac_text(main_port: u16, antigravity_port: u16, custom_domains: &[String]) -> String {
+    let exact: BTreeMap<_, _> = antigravity_exact_hosts()
+        .iter()
+        .map(|name| (name, true))
+        .collect();
     let suffixes: Vec<&str> = ANTHROPIC
         .iter()
         .chain(OPENAI)
-        .chain(ANTIGRAVITY_SUFFIXES)
         .copied()
         .chain(custom_domains.iter().map(String::as_str))
         .collect();
     format!(
-        "function FindProxyForURL(url, host) {{
-  host = host.toLowerCase().replace(/\\.$/, \"\");
-  var proxy = \"PROXY 127.0.0.1:{main_port}; DIRECT\";
-  var exact = {};
-  for (var i = 0; i < exact.length; i++) {{
-    if (host == exact[i]) return proxy;
+        r#"var antigravityHosts = {};
+function matchesSuffix(host, suffixes) {{
+  for (var i = 0; i < suffixes.length; i++) {{
+    if (host == suffixes[i] || dnsDomainIs(host, "." + suffixes[i])) return true;
   }}
-  var suffix = {};
-  for (var i = 0; i < suffix.length; i++) {{
-    if (host == suffix[i] || dnsDomainIs(host, \".\" + suffix[i])) return proxy;
-  }}
-  return \"DIRECT\";
+  return false;
 }}
-",
-        serde_json::json!(ANTIGRAVITY_API),
+function FindProxyForURL(url, host) {{
+  host = host.toLowerCase().replace(/\.$/, "");
+  if (matchesSuffix(host, {})) return "DIRECT";
+  if (antigravityHosts[host] === true || matchesSuffix(host, {})) {{
+    return "PROXY 127.0.0.1:{antigravity_port}";
+  }}
+  if (matchesSuffix(host, {})) return "PROXY 127.0.0.1:{main_port}; DIRECT";
+  return "DIRECT";
+}}
+"#,
+        serde_json::json!(exact),
+        serde_json::json!(ANTIGRAVITY_DIRECT_GOOGLEAPIS),
+        serde_json::json!(ANTIGRAVITY_SUFFIXES),
         serde_json::json!(suffixes),
     )
 }
@@ -132,20 +144,32 @@ mod tests {
     #[test]
     fn pac_has_ai_and_custom_domains() {
         let custom = vec!["cursor.sh".to_string()];
-        let p = pac_text(1500, &custom);
+        let p = pac_text(1500, 1414, &custom);
         assert!(p.contains("claude.ai"));
         assert!(p.contains("chatgpt.com"));
         assert!(p.contains("antigravity.google"));
+        assert!(p.contains("googleapis.com"));
+        assert!(p.contains("drive.googleapis.com"));
         assert!(p.contains("cloudcode-pa.googleapis.com"));
         assert!(p.contains("cursor.sh"));
-        assert!(!p.contains("accounts.google.com"));
+        for host in [
+            "accounts.google.com",
+            "myaccount.google.com",
+            "accounts.google.ru",
+            "auth.cloud.google",
+            "oauth2.googleapis.com",
+        ] {
+            assert!(p.contains(&format!("\"{host}\"")), "{host}");
+        }
+        assert!(p.contains("\"PROXY 127.0.0.1:1414\""));
+        assert!(!p.contains("1414; DIRECT"));
         assert!(p.contains("PROXY 127.0.0.1:1500; DIRECT"));
         assert!(p.contains("return \"DIRECT\""));
     }
 
     #[test]
     fn pac_server_serves_and_stops_cleanly() {
-        let body = Arc::new(Mutex::new(pac_text(1400, &[])));
+        let body = Arc::new(Mutex::new(pac_text(1400, 1414, &[])));
         let srv = start_on(0, body).expect("bind free port");
         let addr = srv.addr();
 

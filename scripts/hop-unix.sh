@@ -4,7 +4,7 @@
 #     - 127.0.0.1:1400 — основной прокси (Claude, OpenAI, Antigravity + ваши домены; остальное direct)
 #     - 127.0.0.1:1414 — отдельный порт для Google Antigravity (включая общие хосты Google)
 #     - Автопереключение между UDP (Hysteria2) и TCP (VLESS TCP/WS/gRPC или Trojan)
-#     - Фоновая пользовательская служба: launchd на macOS, systemd --user на Linux (без sudo)
+#     - Фоновая пользовательская служба: launchd на macOS, systemd --user (или PID-файл) на Linux (без sudo)
 
 set -euo pipefail
 umask 077
@@ -13,8 +13,14 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hop"
 CONFIG_FILE="${CONFIG_DIR}/sing-box.json"
 META_FILE="${CONFIG_DIR}/meta.env"
 LOG_DIR="${CONFIG_DIR}/logs"
+PID_FILE="${CONFIG_DIR}/sing-box.pid"
 MAC_PLIST="${HOME}/Library/LaunchAgents/com.hop.proxy.plist"
 LINUX_UNIT="${HOME}/.config/systemd/user/hop.service"
+LOCAL_SB_BIN="${XDG_DATA_HOME:-$HOME/.local/share}/hop/bin/sing-box"
+
+SING_BOX_VERSION="1.14.4"
+SING_BOX_SHA256_AMD64="699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968"
+SING_BOX_SHA256_ARM64="436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26"
 
 OS_NAME=$(uname -s)
 
@@ -26,6 +32,7 @@ Hop для macOS и Linux
   bash hop-unix.sh setup [опции]      Настроить серверы, конфиг и запустить фоновую службу
   bash hop-unix.sh status             Проверить статус службы и доступ к Anthropic / OpenAI / Antigravity
   bash hop-unix.sh start|stop|restart Управление фоновой службой
+  bash hop-unix.sh copy [main|ag]     Скопировать адрес прокси (1400 или 1414) в буфер обмена
   bash hop-unix.sh antigravity [--cli] [аргументы...]
                                       Запустить Antigravity IDE или CLI (agy) через порт 1414
   bash hop-unix.sh logs               Показать последние строки лога sing-box
@@ -55,7 +62,13 @@ find_sing_box() {
     command -v sing-box
     return 0
   fi
-  for p in /opt/homebrew/bin/sing-box /usr/local/bin/sing-box /usr/bin/sing-box; do
+  for p in \
+    "${HOME}/.local/bin/sing-box" \
+    "${LOCAL_SB_BIN}" \
+    "${HOME}/.local/share/hop/bin/sing-box" \
+    /opt/homebrew/bin/sing-box \
+    /usr/local/bin/sing-box \
+    /usr/bin/sing-box; do
     if [[ -x "${p}" ]]; then
       echo "${p}"
       return 0
@@ -64,11 +77,128 @@ find_sing_box() {
   return 1
 }
 
+verify_sha256() {
+  local file="$1" expected="$2"
+  if command -v sha256sum >/dev/null 2>&1; then
+    echo "${expected}  ${file}" | sha256sum -c - >/dev/null
+  elif command -v shasum >/dev/null 2>&1; then
+    echo "${expected}  ${file}" | shasum -a 256 -c - >/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "${file}" "${expected}" <<'PYEOF'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    for chunk in iter(lambda: f.read(65536), b""):
+        h.update(chunk)
+if h.hexdigest().lower() != sys.argv[2].lower():
+    sys.exit(1)
+PYEOF
+  else
+    echo "Ошибка: не найден sha256sum/shasum/python3 для проверки SHA-256." >&2
+    return 1
+  fi
+}
+
+install_official_sing_box() {
+  local machine sb_arch expected_sha url tmpdir tgz extracted
+  machine=$(uname -m)
+  case "${machine}" in
+    x86_64|amd64)
+      sb_arch="amd64"
+      expected_sha="${SING_BOX_SHA256_AMD64}"
+      ;;
+    aarch64|arm64)
+      sb_arch="arm64"
+      expected_sha="${SING_BOX_SHA256_ARM64}"
+      ;;
+    *)
+      echo "Архитектура ${machine} не поддерживается автоустановкой sing-box. Установите sing-box вручную." >&2
+      return 1
+      ;;
+  esac
+
+  url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-${sb_arch}.tar.gz"
+  tmpdir=$(mktemp -d)
+  trap 'rm -rf "${tmpdir:-}"; trap - RETURN' RETURN
+
+  tgz="${tmpdir}/sing-box.tar.gz"
+  echo "==> Скачиваю официальный sing-box v${SING_BOX_VERSION} (linux-${sb_arch})..."
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "${url}" -o "${tgz}"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "${tgz}" "${url}"
+  else
+    echo "Ошибка: нужен curl или wget для скачивания sing-box." >&2
+    return 1
+  fi
+
+  echo "==> Проверяю SHA-256..."
+  if ! verify_sha256 "${tgz}" "${expected_sha}"; then
+    echo "Ошибка: контрольная сумма SHA-256 архива sing-box не совпала!" >&2
+    return 1
+  fi
+
+  tar -xzf "${tgz}" -C "${tmpdir}"
+  extracted=$(find "${tmpdir}" -maxdepth 2 -type f -name sing-box | head -n 1)
+  if [[ -z "${extracted}" ]]; then
+    echo "Ошибка: бинарник sing-box не найден в архиве." >&2
+    return 1
+  fi
+
+  mkdir -p "$(dirname "${LOCAL_SB_BIN}")"
+  install -m 755 "${extracted}" "${LOCAL_SB_BIN}"
+  "${LOCAL_SB_BIN}" version
+  echo "==> sing-box установлен в ${LOCAL_SB_BIN} (без sudo)"
+}
+
+detect_linux_pm() {
+  for pm in pacman apt-get dnf zypper apk xbps-install; do
+    if command -v "${pm}" >/dev/null 2>&1; then
+      echo "${pm}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+install_via_pm() {
+  local pm="$1"
+  case "${pm}" in
+    pacman)
+      if command -v paru >/dev/null 2>&1; then
+        paru -S --needed sing-box
+      elif command -v yay >/dev/null 2>&1; then
+        yay -S --needed sing-box
+      else
+        sudo pacman -S --needed sing-box
+      fi
+      ;;
+    apt-get)
+      sudo apt-get update && sudo apt-get install -y sing-box
+      ;;
+    dnf)
+      sudo dnf install -y sing-box
+      ;;
+    zypper)
+      sudo zypper install -y sing-box
+      ;;
+    apk)
+      sudo apk add sing-box
+      ;;
+    xbps-install)
+      sudo xbps-install -Sy sing-box
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 ensure_sing_box() {
   if SING_BOX=$(find_sing_box); then
     return 0
   fi
-  echo "sing-box не найден."
+  echo "sing-box не найден (проверены PATH, ~/.local/bin, ~/.local/share/hop/bin, /usr/local/bin, /usr/bin)."
   if [[ "${OS_NAME}" == "Darwin" ]]; then
     if command -v brew >/dev/null 2>&1; then
       echo "Устанавливаю sing-box через Homebrew (brew install sing-box)..."
@@ -79,10 +209,91 @@ ensure_sing_box() {
       echo "Установите sing-box: brew install sing-box (или скачайте с https://sing-box.sagernet.org)." >&2
       exit 1
     fi
+  fi
+
+  local pm="" aur_hint="" distro_name="Linux"
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    distro_name=$(. /etc/os-release && echo "${PRETTY_NAME:-${NAME:-Linux}}")
+  fi
+  pm=$(detect_linux_pm || true)
+
+  if [[ "${pm}" == "pacman" ]]; then
+    if command -v paru >/dev/null 2>&1; then
+      aur_hint="paru -S --needed sing-box"
+    elif command -v yay >/dev/null 2>&1; then
+      aur_hint="yay -S --needed sing-box"
+    else
+      aur_hint="sudo pacman -S --needed sing-box"
+    fi
+    echo "Обнаружен дистрибутив ${distro_name} (пакетный менеджер: pacman)."
+    if [[ -t 0 ]]; then
+      echo "Варианты установки sing-box:"
+      echo "  1) Через пакетный менеджер: ${aur_hint}"
+      echo "  2) Официальный релиз ${SING_BOX_VERSION} в ${LOCAL_SB_BIN} (с проверкой SHA-256, без sudo)"
+      read -r -p "Выберите вариант [1/2, по умолчанию 1]: " choice
+      case "${choice:-1}" in
+        2) install_official_sing_box ;;
+        *) install_via_pm "pacman" || install_official_sing_box ;;
+      esac
+    else
+      echo "Неинтерактивный режим: ставлю официальный sing-box ${SING_BOX_VERSION} в ${LOCAL_SB_BIN} без sudo."
+      install_official_sing_box
+    fi
   else
-    echo "Установите sing-box (https://sing-box.sagernet.org/installation/package-manager/) и повторите запуск." >&2
+    if [[ -n "${pm}" ]]; then
+      echo "Обнаружен дистрибутив ${distro_name} (пакетный менеджер: ${pm})."
+    fi
+    if [[ -t 0 && -n "${pm}" ]]; then
+      echo "Варианты установки sing-box:"
+      echo "  1) Официальный релиз ${SING_BOX_VERSION} в ${LOCAL_SB_BIN} (с проверкой SHA-256, без sudo) — рекомендуется"
+      echo "  2) Через системный пакетный менеджер (${pm}, потребуется sudo)"
+      read -r -p "Выберите вариант [1/2, по умолчанию 1]: " choice
+      case "${choice:-1}" in
+        2) install_via_pm "${pm}" || install_official_sing_box ;;
+        *) install_official_sing_box ;;
+      esac
+    else
+      install_official_sing_box
+    fi
+  fi
+
+  if ! SING_BOX=$(find_sing_box); then
+    echo "Ошибка: не удалось найти sing-box после установки." >&2
     exit 1
   fi
+}
+
+SYSTEMD_USER_REASON=""
+
+check_systemd_user() {
+  SYSTEMD_USER_REASON=""
+  if ! command -v systemctl >/dev/null 2>&1; then
+    SYSTEMD_USER_REASON="команда systemctl не найдена"
+    return 1
+  fi
+  local missing=()
+  if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+    missing+=("XDG_RUNTIME_DIR")
+  fi
+  if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+    missing+=("DBUS_SESSION_BUS_ADDRESS")
+  fi
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    SYSTEMD_USER_REASON="не заданы переменные окружения: ${missing[*]} (часто бывает при запуске через su/sudo)"
+    return 1
+  fi
+  if ! systemctl --user show-environment >/dev/null 2>&1; then
+    SYSTEMD_USER_REASON="systemctl --user недоступен для текущей сессии"
+    return 1
+  fi
+  return 0
+}
+
+print_systemd_hint() {
+  echo "Предупреждение: systemd --user недоступен (${SYSTEMD_USER_REASON}). Использую fallback через PID-файл." >&2
+  echo "Подсказка: если вы вошли через su/sudo, откройте прямую пользовательскую сессию (ssh/логин)." >&2
+  echo "Для автозапуска и работы user-служб без активной GUI-сессии выполните: sudo loginctl enable-linger \"\$USER\"" >&2
 }
 
 generate_config() {
@@ -341,13 +552,55 @@ outbounds.append({"type": "direct", "tag": "direct"})
 
 anthropic = ["anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com", "clau.de", "claude.site"]
 openai = ["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"]
-ag_suffixes = ["antigravity.google", "antigravity.google.com"]
+ag_suffixes = ["antigravity.google", "antigravity.google.com", "googleapis.com"]
+ag_direct_googleapis = [
+    "android.googleapis.com",
+    "clientservices.googleapis.com",
+    "content-autofill.googleapis.com",
+    "content.googleapis.com",
+    "docs.googleapis.com",
+    "drive.googleapis.com",
+    "fcm.googleapis.com",
+    "firebaseinstallations.googleapis.com",
+    "firebaseremoteconfig.googleapis.com",
+    "fonts.googleapis.com",
+    "maps.googleapis.com",
+    "optimizationguide-pa.googleapis.com",
+    "photoslibrary.googleapis.com",
+    "places.googleapis.com",
+    "play.googleapis.com",
+    "routes.googleapis.com",
+    "safebrowsing.googleapis.com",
+    "sheets.googleapis.com",
+    "slides.googleapis.com",
+    "storage.googleapis.com",
+    "translate.googleapis.com",
+    "translation.googleapis.com",
+    "update.googleapis.com",
+    "upload.googleapis.com",
+    "www.googleapis.com",
+    "youtube.googleapis.com",
+    "youtubei.googleapis.com",
+]
 ag_api = [
     "aicode.googleapis.com",
+    "autopush-cloudcode-pa.sandbox.googleapis.com",
     "businessaicode.googleapis.com",
     "cloudcode-pa.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
     "generativelanguage.googleapis.com",
+    "jetski-webchannel.googleapis.com",
+]
+google_account_hosts = [
+    "accounts.google.com",
+    "myaccount.google.com",
+    "auth.cloud.google",
+    "oauth2.googleapis.com",
+    "oauth2.mtls.googleapis.com",
+    "openidconnect.googleapis.com",
+    "accounts.youtube.com",
+    "accounts.blogger.com",
 ]
 ag_google_suffixes = [
     "1e100.net", "android.com", "chrome.com", "chromium.org", "deps.dev",
@@ -389,14 +642,19 @@ def with_abs(items):
         out.append(x)
     return out
 
+regional_tlds = ag_google_regional.split()
 ag_all_suffixes = with_abs(
-    ag_google_suffixes + [f"google.{t}" for t in ag_google_regional.split()]
+    ag_google_suffixes + [f"google.{t}" for t in regional_tlds]
 )
-ag_all_domains = with_abs(ag_google_domains)
+ag_all_domains = with_abs(ag_google_domains + google_account_hosts)
+ag_exact_hosts = with_abs(
+    sorted(set(ag_api + google_account_hosts + [f"accounts.google.{t}" for t in regional_tlds]))
+)
 custom = clean_domains(domains_raw)
 
 rules = [
     {"action": "sniff"},
+    {"domain_suffix": with_abs(ag_direct_googleapis), "outbound": "direct"},
     {
         "inbound": "antigravity-client",
         "domain": ag_all_domains,
@@ -404,8 +662,9 @@ rules = [
         "outbound": ai_outbound,
     },
     {"inbound": "antigravity-client", "outbound": "direct"},
-    {"domain_suffix": anthropic + openai, "outbound": ai_outbound},
-    {"domain": ag_api, "domain_suffix": ag_suffixes, "outbound": ai_outbound},
+    {"domain_suffix": anthropic, "outbound": ai_outbound},
+    {"domain_suffix": openai, "outbound": ai_outbound},
+    {"domain": ag_exact_hosts, "domain_suffix": with_abs(ag_suffixes), "outbound": ai_outbound},
 ]
 if custom:
     rules.append({"domain_suffix": custom, "outbound": ai_outbound})
@@ -435,6 +694,51 @@ PYEOF
   chmod 600 "${out_file}"
 }
 
+pid_is_running() {
+  local pid
+  [[ -f "${PID_FILE}" ]] || return 1
+  pid=$(tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null || true)
+  [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "${pid}" 2>/dev/null
+}
+
+start_pid_fallback() {
+  local sb="$1" pid
+  stop_pid_fallback
+  mkdir -p "${CONFIG_DIR}" "${LOG_DIR}"
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "${sb}" run -c "${CONFIG_FILE}" >> "${LOG_DIR}/sing-box.stderr.log" 2>&1 < /dev/null &
+  else
+    nohup "${sb}" run -c "${CONFIG_FILE}" >> "${LOG_DIR}/sing-box.stderr.log" 2>&1 < /dev/null &
+  fi
+  pid=$!
+  printf '%s\n' "${pid}" > "${PID_FILE}"
+  chmod 600 "${PID_FILE}"
+  sleep 0.3
+  if ! kill -0 "${pid}" 2>/dev/null; then
+    rm -f "${PID_FILE}"
+    echo "Ошибка: фоновый процесс sing-box завершился сразу после запуска (см. ${LOG_DIR}/sing-box.stderr.log)." >&2
+    return 1
+  fi
+}
+
+stop_pid_fallback() {
+  local pid i=0
+  [[ -f "${PID_FILE}" ]] || return 0
+  pid=$(tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null || true)
+  if [[ "${pid}" =~ ^[0-9]+$ ]] && kill -0 "${pid}" 2>/dev/null; then
+    kill "${pid}" 2>/dev/null || true
+    while kill -0 "${pid}" 2>/dev/null && [[ $i -lt 20 ]]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+      kill -9 "${pid}" 2>/dev/null || true
+    fi
+  fi
+  rm -f "${PID_FILE}"
+}
+
 install_service() {
   local sb="$1"
   if [[ "${OS_NAME}" == "Darwin" ]]; then
@@ -455,11 +759,13 @@ PYEOF
     launchctl bootout "gui/$(id -u)" "${MAC_PLIST}" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/$(id -u)" "${MAC_PLIST}"
   else
-    mkdir -p "${HOME}/.config/systemd/user"
-    local sb_q cfg_q
-    sb_q=$(printf '%s' "${sb}" | sed 's/\\/\\\\/g; s/"/\\"/g')
-    cfg_q=$(printf '%s' "${CONFIG_FILE}" | sed 's/\\/\\\\/g; s/"/\\"/g')
-    cat > "${LINUX_UNIT}" <<EOF
+    if check_systemd_user; then
+      stop_pid_fallback
+      mkdir -p "${HOME}/.config/systemd/user"
+      local sb_q cfg_q
+      sb_q=$(printf '%s' "${sb}" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      cfg_q=$(printf '%s' "${CONFIG_FILE}" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      cat > "${LINUX_UNIT}" <<EOF
 [Unit]
 Description=Hop AI Proxy (sing-box)
 After=network-online.target
@@ -472,9 +778,13 @@ RestartSec=3
 [Install]
 WantedBy=default.target
 EOF
-    systemctl --user daemon-reload
-    systemctl --user enable --now hop.service
-    systemctl --user restart hop.service
+      systemctl --user daemon-reload
+      systemctl --user enable --now hop.service
+      systemctl --user restart hop.service
+    else
+      print_systemd_hint
+      start_pid_fallback "${sb}"
+    fi
   fi
 }
 
@@ -529,6 +839,10 @@ EOF
   fi
 
   echo ""
+  echo "Адреса локальных прокси:"
+  echo "  Основной:    http://127.0.0.1:${main_port}   (скопировать: bash $0 copy)"
+  echo "  Antigravity: http://127.0.0.1:${ag_port}   (скопировать: bash $0 copy ag)"
+  echo ""
   echo "Готово! Для запуска Claude Code / Codex CLI через Hop:"
   echo "  HTTP_PROXY=\"http://127.0.0.1:${main_port}\" HTTPS_PROXY=\"http://127.0.0.1:${main_port}\" claude"
   echo ""
@@ -565,13 +879,23 @@ cmd_status() {
       echo "Служба Hop (launchd): не запущена"
     fi
   else
-    if systemctl --user is-active --quiet hop.service 2>/dev/null; then
-      echo "Служба Hop (systemd --user): запущена"
+    if check_systemd_user; then
+      if systemctl --user is-active --quiet hop.service 2>/dev/null; then
+        echo "Служба Hop (systemd --user): запущена"
+      elif pid_is_running; then
+        echo "Служба Hop (PID $(cat "${PID_FILE}")): запущена"
+      else
+        echo "Служба Hop (systemd --user): не запущена"
+      fi
+    elif pid_is_running; then
+      echo "Служба Hop (PID $(cat "${PID_FILE}"), без systemd --user): запущена"
     else
-      echo "Служба Hop (systemd --user): не запущена"
+      echo "Служба Hop (fallback PID): не запущена (${SYSTEMD_USER_REASON})"
     fi
   fi
-  echo "Порты: основной 127.0.0.1:${MAIN_PORT}, Antigravity 127.0.0.1:${AG_PORT}"
+  echo "Основной прокси: http://127.0.0.1:${MAIN_PORT}"
+  echo "Antigravity:     http://127.0.0.1:${AG_PORT}"
+  echo "Скопировать:     bash $0 copy [main|ag]"
   echo "Anthropic:   $(probe_url "${MAIN_PORT}" "https://api.anthropic.com/v1/messages")"
   echo "OpenAI:      $(probe_url "${MAIN_PORT}" "https://api.openai.com/v1/models")"
   echo "Antigravity: $(probe_url "${MAIN_PORT}" "https://cloudcode-pa.googleapis.com/")"
@@ -586,9 +910,70 @@ cmd_service() {
       restart) launchctl bootout "gui/$(id -u)" "${MAC_PLIST}" >/dev/null 2>&1 || true; launchctl bootstrap "gui/$(id -u)" "${MAC_PLIST}" ;;
     esac
   else
-    systemctl --user "${action}" hop.service
+    if check_systemd_user; then
+      stop_pid_fallback
+      systemctl --user "${action}" hop.service
+    else
+      print_systemd_hint
+      case "${action}" in
+        start)
+          if [[ ! -f "${CONFIG_FILE}" ]]; then
+            echo "Конфиг ${CONFIG_FILE} не найден. Сначала выполните: bash $0 setup" >&2
+            exit 1
+          fi
+          ensure_sing_box
+          start_pid_fallback "${SING_BOX}"
+          ;;
+        stop)
+          stop_pid_fallback
+          ;;
+        restart)
+          if [[ ! -f "${CONFIG_FILE}" ]]; then
+            echo "Конфиг ${CONFIG_FILE} не найден. Сначала выполните: bash $0 setup" >&2
+            exit 1
+          fi
+          ensure_sing_box
+          start_pid_fallback "${SING_BOX}"
+          ;;
+      esac
+    fi
   fi
   echo "Готово: ${action}"
+}
+
+cmd_copy() {
+  load_meta
+  local target="${1:-main}" url
+  case "${target}" in
+    main) url="http://127.0.0.1:${MAIN_PORT}" ;;
+    ag)   url="http://127.0.0.1:${AG_PORT}" ;;
+    -h|--help) usage; return 0 ;;
+    *)    echo "Неизвестная цель для copy: ${target} (ожидалось main или ag)" >&2; exit 1 ;;
+  esac
+
+  if [[ "${OS_NAME}" == "Darwin" ]] && command -v pbcopy >/dev/null 2>&1; then
+    printf '%s' "${url}" | pbcopy
+    echo "Скопировано (pbcopy): ${url}"
+    return 0
+  fi
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "${url}" | wl-copy
+    echo "Скопировано (wl-copy): ${url}"
+    return 0
+  fi
+  if [[ -n "${DISPLAY:-}" ]] && command -v xclip >/dev/null 2>&1; then
+    printf '%s' "${url}" | xclip -selection clipboard
+    echo "Скопировано (xclip): ${url}"
+    return 0
+  fi
+  if [[ -n "${DISPLAY:-}" ]] && command -v xsel >/dev/null 2>&1; then
+    printf '%s' "${url}" | xsel --clipboard --input
+    echo "Скопировано (xsel): ${url}"
+    return 0
+  fi
+
+  echo "Адрес: ${url}"
+  echo "Подсказка: установите wl-copy (Wayland) или xclip/xsel (X11) для автоматического копирования в буфер."
 }
 
 cmd_antigravity() {
@@ -627,9 +1012,14 @@ cmd_uninstall() {
     launchctl bootout "gui/$(id -u)" "${MAC_PLIST}" >/dev/null 2>&1 || true
     rm -f "${MAC_PLIST}"
   else
-    systemctl --user disable --now hop.service >/dev/null 2>&1 || true
-    rm -f "${LINUX_UNIT}"
-    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    stop_pid_fallback
+    if check_systemd_user; then
+      systemctl --user disable --now hop.service >/dev/null 2>&1 || true
+      rm -f "${LINUX_UNIT}"
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    else
+      rm -f "${LINUX_UNIT}"
+    fi
   fi
   rm -rf "${CONFIG_DIR}"
   echo "Служба и конфиги Hop удалены."
@@ -639,6 +1029,7 @@ case "${1:-}" in
   setup)               shift; cmd_setup "$@" ;;
   status)              cmd_status ;;
   start|stop|restart)  cmd_service "$1" ;;
+  copy)                shift; cmd_copy "$@" ;;
   antigravity)         shift; cmd_antigravity "$@" ;;
   logs)                cmd_logs ;;
   uninstall)           cmd_uninstall ;;

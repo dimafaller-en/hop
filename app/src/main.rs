@@ -10,6 +10,7 @@ mod platform;
 mod popover;
 mod supervisor;
 mod sysproxy;
+mod syswatch;
 mod view;
 
 use std::path::Path;
@@ -163,6 +164,7 @@ fn main() {
             return;
         }
     };
+    let mut syswatch = Some(syswatch::SysWatch::start(core.clone()));
 
     let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -232,10 +234,25 @@ fn main() {
         });
     }
 
+    let (ads_tx, ads_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let core_ads = core.clone();
+        let p_ads = event_loop.create_proxy();
+        std::thread::spawn(move || {
+            while ads_rx.recv().is_ok() {
+                let want = !core_ads.ads_block_enabled();
+                if let Err(e) = core_ads.set_ads_block(want) {
+                    log(format!("блокировка рекламы не изменена: {e}"));
+                }
+                let _ = p_ads.send_event(Ui::Snap(core_ads.snapshot()));
+            }
+        });
+    }
+
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
 
-        let handle_action = |action: PopAction,
+        let mut handle_action = |action: PopAction,
                              tray_ref: &mut Option<TrayIcon>,
                              last_snap: &Snapshot,
                              flow_ref: &mut ControlFlow| {
@@ -259,7 +276,10 @@ fn main() {
                         log(format!("системный прокси не изменён: {e}"));
                     }
                 }
-                PopAction::CopyDiagnostics => {}
+                PopAction::ToggleAds => {
+                    let _ = ads_tx.send(());
+                }
+                PopAction::CopyMainProxy | PopAction::CopyAgProxy | PopAction::CopyDiagnostics => {}
                 PopAction::OpenUpdate => {
                     if let Some(upd) = last_snap
                         .available_update
@@ -273,6 +293,9 @@ fn main() {
                 PopAction::Quit => {
                     popover::close();
                     *tray_ref = None;
+                    if let Some(mut sw) = syswatch.take() {
+                        sw.stop();
+                    }
                     core_loop.shutdown();
                     *flow_ref = ControlFlow::Exit;
                     return;
@@ -300,6 +323,9 @@ fn main() {
                     Err(e) => {
                         let msg = format!("Значок в трее не создан: {e}");
                         log(&msg);
+                        if let Some(mut sw) = syswatch.take() {
+                            sw.stop();
+                        }
                         core_loop.shutdown();
                         *flow = ControlFlow::Exit;
                     }

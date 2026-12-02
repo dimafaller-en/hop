@@ -28,6 +28,12 @@ pub const PRESET_DEV_AI: &[&str] = &[
     "copilot-proxy.githubusercontent.com",
 ];
 pub const PRESET_DESIGN: &[&str] = &["figma.com", "notion.so", "notion.site", "notion.com"];
+pub const DEFAULT_ADS_ALLOW: &[&str] = &[
+    "metrika.yandex.ru",
+    "analytics.google.com",
+    "ads.vk.com",
+    "ads.yandex.ru",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -37,6 +43,8 @@ pub enum ExitSetting {
     Own,
     #[serde(rename = "own_udp")]
     OwnUdp,
+    #[serde(rename = "proxy")]
+    Proxy,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +115,16 @@ pub struct Settings {
     pub custom_domains: Vec<String>,
     /// Какие сервисы проверять для статуса выхода.
     pub check_targets: CheckTargets,
+    /// Блокировка рекламы через DNS Hop (по умолчанию выключена).
+    pub ads_block: bool,
+    /// Исключения из блокировки рекламы (суффиксы доменов).
+    pub ads_allow: Vec<String>,
+    /// Пользовательский DoH-сервер (если пусто/None — DoH Яндекса).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_server: Option<String>,
+    /// Bootstrap IP для DoH-сервера (если пусто/None — 77.88.8.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_bootstrap: Option<String>,
 }
 
 impl Default for Settings {
@@ -120,6 +138,10 @@ impl Default for Settings {
             presets: DomainPresets::default(),
             custom_domains: Vec::new(),
             check_targets: CheckTargets::default(),
+            ads_block: false,
+            ads_allow: DEFAULT_ADS_ALLOW.iter().map(|s| (*s).to_string()).collect(),
+            dns_server: None,
+            dns_bootstrap: None,
         }
     }
 }
@@ -151,11 +173,14 @@ pub struct Servers {
     /// UDP-сервер: Hysteria2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_udp: Option<OwnServer>,
+    /// Внешний прокси (HTTP / HTTPS / SOCKS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<OwnServer>,
 }
 
 impl Servers {
     pub fn is_empty(&self) -> bool {
-        self.own.is_none() && self.own_udp.is_none()
+        self.own.is_none() && self.own_udp.is_none() && self.proxy.is_none()
     }
 }
 
@@ -168,7 +193,7 @@ pub fn validate_ports(main_port: u16, antigravity_port: u16) -> Result<()> {
         if port < 1024 {
             bail!("{label} должен быть от 1024 до 65535");
         }
-        if matches!(port, PORT_CLASH | PORT_PAC | 1411 | 1413) {
+        if matches!(port, PORT_CLASH | PORT_PAC | 1411 | 1412 | 1413) {
             bail!("{label} ({port}) занят служебным портом Hop");
         }
     }
@@ -201,7 +226,23 @@ pub fn parse_custom_domains(raw: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn clean_domain(raw: &str) -> Result<String> {
+pub(crate) fn normalize_domains(domains: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in domains {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let d = clean_domain(token)?;
+        if seen.insert(d.clone()) {
+            out.push(d);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn clean_domain(raw: &str) -> Result<String> {
     let mut s = raw.trim().to_ascii_lowercase();
     if let Some(rest) = s.strip_prefix("https://") {
         s = rest.to_string();
@@ -327,6 +368,23 @@ impl Settings {
             .iter()
             .filter_map(|d| clean_domain(d).ok())
             .collect();
+        s.ads_allow = s
+            .ads_allow
+            .iter()
+            .filter_map(|d| clean_domain(d).ok())
+            .collect();
+        s.dns_server = s
+            .dns_server
+            .and_then(|v| {
+                let t = v.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            });
+        s.dns_bootstrap = s
+            .dns_bootstrap
+            .and_then(|v| {
+                let t = v.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            });
         s.check_targets = s.check_targets.normalized();
         s
     }
@@ -360,6 +418,21 @@ mod tests {
         assert!(s.custom_domains.is_empty());
         assert_eq!(s.check_targets, CheckTargets::default());
         assert_eq!(s.presets, DomainPresets::default());
+        assert!(!s.ads_block);
+        assert_eq!(
+            s.ads_allow,
+            vec![
+                "metrika.yandex.ru",
+                "analytics.google.com",
+                "ads.vk.com",
+                "ads.yandex.ru",
+            ]
+        );
+        assert_eq!(s.dns_server, None);
+        assert_eq!(s.dns_bootstrap, None);
+
+        let s_empty_allow: Settings = serde_json::from_str(r#"{"ads_allow":[]}"#).unwrap();
+        assert!(s_empty_allow.ads_allow.is_empty());
     }
 
     #[test]
@@ -395,6 +468,31 @@ mod tests {
         assert!(validate_ports(1400, 1400).is_err());
         assert!(validate_ports(1402, 1414).is_err());
         assert!(validate_ports(1400, 1403).is_err());
+        assert!(validate_ports(1412, 1414).is_err());
+        assert!(validate_ports(1400, 1412).is_err());
+    }
+
+    #[test]
+    fn proxy_setting_and_servers_serde() {
+        let s: Settings = serde_json::from_str(r#"{"exit":"proxy"}"#).unwrap();
+        assert_eq!(s.exit, ExitSetting::Proxy);
+        assert_eq!(serde_json::to_string(&ExitSetting::Proxy).unwrap(), r#""proxy""#);
+
+        let empty = Servers::default();
+        assert!(empty.is_empty());
+
+        let with_proxy = Servers {
+            own: None,
+            own_udp: None,
+            proxy: Some(OwnServer {
+                link: "http://127.0.0.1:7890".into(),
+                name: "Clash".into(),
+            }),
+        };
+        assert!(!with_proxy.is_empty());
+        let json = serde_json::to_string(&with_proxy).unwrap();
+        let decoded: Servers = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, with_proxy);
     }
 
     #[test]

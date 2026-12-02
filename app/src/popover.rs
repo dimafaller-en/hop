@@ -26,11 +26,14 @@ use crate::{autorun, view};
 pub enum PopAction {
     Exit(ExitSetting),
     ToggleSysproxy,
+    ToggleAds,
     ToggleAutorun,
     CheckNow,
     OpenSettings,
     OpenLog,
     OpenConfig,
+    CopyMainProxy,
+    CopyAgProxy,
     CopyDiagnostics,
     OpenUpdate,
     Quit,
@@ -41,6 +44,7 @@ const WM_REFRESH: u32 = WM_APP + 2;
 const WM_DIAG_READY: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_DIAG_COPIED: usize = 1;
+const TIMER_PROXY_COPIED: usize = 2;
 
 #[derive(Clone)]
 struct Hit {
@@ -66,6 +70,9 @@ struct Ctx {
     diag_copied: bool,
     diag_pending: Arc<Mutex<DiagSlot>>,
     diag_timer_active: bool,
+    proxy_targets: [String; 2],
+    proxy_copied: Option<u8>,
+    proxy_timer_active: bool,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -172,9 +179,9 @@ fn compute_height(snap: &Snapshot, dpi: i32) -> i32 {
     h += 8 + 1 + 8; // divider
     h += 28; // exit selector row
     h += 8 + 1 + 6; // divider
-    h += 2 * 30; // sysproxy + autorun
+    h += 3 * 30; // sysproxy + ads + autorun
     h += 6 + 1 + 6; // divider
-    h += 2 * 30 + 30; // check+settings, log+folder, copy diagnostics
+    h += 3 * 30 + 30; // check+settings, log+folder, copy proxy ports, copy diagnostics
     if snap.available_update.is_some() {
         h += 6 + 1 + 6 + 30; // divider + update row
     }
@@ -265,7 +272,7 @@ unsafe fn run(
         };
 
         let snap = core.snapshot();
-        let w = sc(292, dpi);
+        let w = sc(316, dpi);
         let h = compute_height(&snap, dpi);
 
         let mut work = RECT::default();
@@ -307,6 +314,9 @@ unsafe fn run(
             diag_copied: false,
             diag_pending: Arc::new(Mutex::new(DiagSlot::default())),
             diag_timer_active: false,
+            proxy_targets: [String::new(), String::new()],
+            proxy_copied: None,
+            proxy_timer_active: false,
         }));
 
         let Ok(hwnd) = CreateWindowExW(
@@ -441,6 +451,7 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
 
         let snap = c.core.snapshot();
         let sys_on = c.core.system_proxy_enabled();
+        let ads_on = c.core.ads_block_enabled();
         let auto_on = autorun::is_enabled();
         let prev_hover = c.hover;
         c.hits.clear();
@@ -543,11 +554,12 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
 
         // 3. Переключение выхода (inline без рамок и цветных плашек)
         let exit_h = s(28);
-        let col_w = (cw - pad_x * 2) / 3;
+        let col_w = (cw - pad_x * 2) / 4;
         let exits = [
             ("Авто", ExitSetting::Auto, true),
             ("UDP", ExitSetting::OwnUdp, snap.has_own_udp()),
             ("TCP", ExitSetting::Own, snap.has_own()),
+            ("Прокси", ExitSetting::Proxy, snap.has_proxy()),
         ];
         for (i, (label, setting, enabled)) in exits.into_iter().enumerate() {
             let r = RECT {
@@ -577,6 +589,7 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
         // 4. Переключатели
         let toggles = [
             ("Системный прокси для ИИ", sys_on, PopAction::ToggleSysproxy),
+            ("Блокировать рекламу", ads_on, PopAction::ToggleAds),
             ("Запускать вместе с Windows", auto_on, PopAction::ToggleAutorun),
         ];
         for (label, checked, action) in toggles {
@@ -647,6 +660,47 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
             }
             y += row_h;
         }
+
+        // Быстрое копирование адресов локального прокси
+        let cfg = c.core.current_config();
+        c.proxy_targets = [
+            format!("http://127.0.0.1:{}", cfg.main_port),
+            format!("http://127.0.0.1:{}", cfg.antigravity_port),
+        ];
+        let proxy_row_h = s(30);
+        let proxy_enabled = !c.diag_busy;
+        let proxy_cols = [
+            (format!("Прокси :{}", cfg.main_port), PopAction::CopyMainProxy, 0u8),
+            (format!("Antigravity :{}", cfg.antigravity_port), PopAction::CopyAgProxy, 1u8),
+        ];
+        for (ci, (label, action, slot_id)) in proxy_cols.into_iter().enumerate() {
+            let r = RECT {
+                left: s(6) + (ci as i32) * half,
+                top: y,
+                right: if ci == 0 { s(6) + half } else { cw - s(6) },
+                bottom: y + proxy_row_h,
+            };
+            let idx = c.hits.len();
+            c.hits.push(Hit { rect: r, action, enabled: proxy_enabled });
+            if proxy_enabled && prev_hover == Some(idx) {
+                fill_rect(hdc, r, pal.hover);
+            }
+            let copied = c.proxy_copied == Some(slot_id);
+            SelectObject(hdc, if copied { f_small.into() } else { f_reg.into() });
+            let (text, col) = if copied {
+                ("Скопировано ✓", pal.green)
+            } else {
+                (label.as_str(), if proxy_enabled { pal.text } else { pal.disabled })
+            };
+            draw_text_rect(
+                hdc,
+                text,
+                RECT { left: r.left + s(8), top: r.top, right: r.right - s(8), bottom: r.bottom },
+                col,
+                DT_LEFT | DT_END_ELLIPSIS,
+            );
+        }
+        y += proxy_row_h;
 
         // Полноширинная строка: «Скопировать диагностику»
         let diag_h = s(30);
@@ -856,7 +910,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     h.enabled.then(|| (h.action, c.dispatch.clone()))
                 });
                 if let Some((action, dispatch)) = picked {
-                    if action == PopAction::CopyDiagnostics {
+                    if matches!(action, PopAction::CopyMainProxy | PopAction::CopyAgProxy) {
+                        if let Some(c) = get_ctx(hwnd)
+                            && !c.diag_busy
+                        {
+                            let slot_id = if action == PopAction::CopyMainProxy { 0usize } else { 1usize };
+                            let addr = c.proxy_targets[slot_id].clone();
+                            let ok = crate::clipboard::copy_text(Some(hwnd), &addr);
+                            if ok {
+                                hop_core::applog::log(format!("адрес прокси скопирован: {addr}"));
+                                if c.proxy_timer_active {
+                                    let _ = KillTimer(Some(hwnd), TIMER_PROXY_COPIED);
+                                    c.proxy_timer_active = false;
+                                }
+                                c.proxy_copied = Some(slot_id as u8);
+                                let _ = SetTimer(Some(hwnd), TIMER_PROXY_COPIED, 2500, None);
+                                c.proxy_timer_active = true;
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            } else {
+                                hop_core::applog::log(format!(
+                                    "не удалось скопировать адрес прокси {addr} в буфер обмена"
+                                ));
+                            }
+                        }
+                    } else if action == PopAction::CopyDiagnostics {
                         if let Some(c) = get_ctx(hwnd)
                             && !c.diag_busy
                         {
@@ -941,6 +1018,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         c.diag_copied = false;
                     }
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if wp.0 == TIMER_PROXY_COPIED {
+                    let _ = KillTimer(Some(hwnd), TIMER_PROXY_COPIED);
+                    if let Some(c) = get_ctx(hwnd) {
+                        c.proxy_timer_active = false;
+                        c.proxy_copied = None;
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
             }
@@ -967,6 +1051,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if c.diag_timer_active {
                         let _ = KillTimer(Some(hwnd), TIMER_DIAG_COPIED);
                         c.diag_timer_active = false;
+                    }
+                    if c.proxy_timer_active {
+                        let _ = KillTimer(Some(hwnd), TIMER_PROXY_COPIED);
+                        c.proxy_timer_active = false;
                     }
                     let pending_report = c.diag_pending.lock().ok().and_then(|mut s| {
                         s.closed = true;
