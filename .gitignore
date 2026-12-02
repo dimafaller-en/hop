@@ -3,5 +3,8 @@
 /dist/
 /Hop.exe
 /app/target/
+/installer/out/
+/installer/HopSetup/bin/
+/installer/HopSetup/obj/
 *.bak*
 *.zip
