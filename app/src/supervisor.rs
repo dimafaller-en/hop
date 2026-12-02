@@ -20,11 +20,11 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::core::PCWSTR;
 
-use crate::applog::{log, rotate_if_big};
-use crate::paths::Paths;
-use crate::singbox_config::CREATE_NO_WINDOW;
-use crate::state::State;
+use hop_core::applog::{log, rotate_if_big};
+use hop_core::state::State;
+use hop_core::{CorePaths, SingBoxController};
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BACKOFF: [u64; 5] = [1, 2, 5, 10, 30];
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const STABLE_AFTER: Duration = Duration::from_secs(120);
@@ -66,7 +66,7 @@ impl Drop for Job {
 }
 
 struct Inner {
-    paths: Paths,
+    paths: CorePaths,
     state: Arc<State>,
     stop: AtomicBool,
     job: Job,
@@ -90,7 +90,7 @@ fn port_open(port: u16) -> bool {
 impl Supervisor {
     /// Ротирует журналы и запускает поток надзора за sing-box.
     pub fn start(
-        paths: Paths,
+        paths: CorePaths,
         state: Arc<State>,
         blocked: bool,
         ports: Vec<u16>,
@@ -116,13 +116,15 @@ impl Supervisor {
             thread: Mutex::new(Some(handle)),
         })
     }
+}
 
-    pub fn set_ports(&self, ports: Vec<u16>) {
+impl SingBoxController for Supervisor {
+    fn set_ports(&self, ports: Vec<u16>) {
         *self.inner.ports.lock().unwrap() = ports;
     }
 
     /// Разблокировать и (пере)запустить sing-box без паузы.
-    pub fn restart_singbox(&self) {
+    fn restart(&self) {
         let was_blocked = self.inner.blocked.swap(false, Ordering::SeqCst);
         if !was_blocked {
             self.inner.restart_req.store(true, Ordering::SeqCst);
@@ -130,24 +132,13 @@ impl Supervisor {
     }
 
     /// Остановить sing-box и держать его выключенным (например, когда удалены все серверы).
-    pub fn pause_singbox(&self) {
+    fn pause(&self) {
         self.inner.blocked.store(true, Ordering::SeqCst);
         self.inner.restart_req.store(true, Ordering::SeqCst);
     }
 
-    /// Функция перезапуска sing-box для других потоков.
-    pub fn restart_fn(&self) -> Box<dyn Fn() + Send + Sync> {
-        let inner = self.inner.clone();
-        Box::new(move || {
-            let was_blocked = inner.blocked.swap(false, Ordering::SeqCst);
-            if !was_blocked {
-                inner.restart_req.store(true, Ordering::SeqCst);
-            }
-        })
-    }
-
     /// Остановить sing-box и дождаться потока.
-    pub fn stop(&self) {
+    fn stop(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.lock().unwrap().take() {
             let _ = t.join();
@@ -157,7 +148,7 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        self.stop();
+        SingBoxController::stop(self);
     }
 }
 
@@ -192,16 +183,23 @@ impl Inner {
             .append(true)
             .open(&out_path)
             .with_context(|| format!("журнал {}", out_path.display()))?;
-        let mut cmd = Command::new(p.sing_box_exe());
+        let data_dir = std::path::absolute(&p.data_dir)?;
+        let cfg_path = std::path::absolute(p.sing_box_config())?;
+        let exe = if p.sing_box_exe.components().count() > 1 {
+            std::path::absolute(&p.sing_box_exe)?
+        } else {
+            p.sing_box_exe.clone()
+        };
+        let mut cmd = Command::new(&exe);
         cmd.arg("run")
             .arg("-c")
-            .arg(p.sing_box_config())
+            .arg(&cfg_path)
             .arg("-D")
-            .arg(&p.data_dir)
+            .arg(&data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(out))
-            .current_dir(&p.data_dir)
+            .current_dir(&data_dir)
             .creation_flags(CREATE_NO_WINDOW);
         let mut child = cmd.spawn()?;
         if let Err(e) = self.job.assign(&child) {

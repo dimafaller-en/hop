@@ -2,6 +2,7 @@
 /logs/
 /dist/
 /Hop.exe
+/target/
 /app/target/
 /installer/out/
 /installer/HopSetup/bin/

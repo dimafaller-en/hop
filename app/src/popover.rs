@@ -6,9 +6,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use hop::Core;
-use hop::settings::ExitSetting;
-use hop::state::{Level, ProbeResult, Snapshot, Verdict};
+use hop_core::Core;
+use hop_core::settings::ExitSetting;
+use hop_core::state::{Level, ProbeResult, Snapshot, Verdict};
 use windows::Win32::Foundation::{COLORREF, FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};

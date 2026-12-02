@@ -2,7 +2,7 @@
 #   pwsh installer/build.ps1
 # Ключи:
 #   -Version 1.0.0 — номер версии (по умолчанию из app/Cargo.toml);
-#   -HopExe <путь> — путь к готовому Hop.exe (по умолчанию ..\Hop.exe или ..\app\target\release\Hop.exe);
+#   -HopExe <путь> — путь к готовому Hop.exe (по умолчанию ..\Hop.exe или ..\target\release\Hop.exe);
 #   -Quality 5 — степень сжатия Brotli (1..11, по умолчанию 5);
 #   -OutDir out — папка для выходных файлов (по умолчанию installer/out).
 param(
@@ -27,7 +27,7 @@ if (-not $Version) {
 if (-not $HopExe) {
     $candidates = @(
         (Join-Path $repo 'Hop.exe'),
-        (Join-Path $repo 'app/target/release/Hop.exe')
+        (Join-Path $repo 'target/release/Hop.exe')
     )
     $HopExe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $HopExe) {

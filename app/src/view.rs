@@ -1,7 +1,7 @@
 //! Тексты, задержки и значок трея по снимку состояния ядра.
 
-use hop::checker::exit_name;
-use hop::state::{ExitCheck, ExitKind, Level, ProbeResult, Snapshot, Verdict};
+use hop_core::checker::exit_name;
+use hop_core::state::{ExitCheck, ExitKind, Level, ProbeResult, Snapshot, Verdict};
 use tray_icon::Icon;
 
 #[path = "../assets/icon_mask.rs"]
@@ -123,7 +123,7 @@ fn icon_rgba(r: u8, g: u8, b: u8) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hop::settings::{CheckTargets, ExitSetting};
+    use hop_core::settings::{CheckTargets, ExitSetting};
 
     #[test]
     fn icon_for_every_level() {

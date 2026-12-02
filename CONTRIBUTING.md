@@ -4,20 +4,25 @@
 
 ## 1. Быстрый старт
 
-- **Windows-приложение:** исходники в `app/` (Rust, edition 2024).
+- **Cargo workspace (`hop-core/` и `app/`):** Rust, edition 2024. Из корня репозитория:
   ```powershell
-  cd app
-  cargo test --locked
-  cargo build --release --locked
+  # Windows (весь workspace и клиент Hop.exe)
+  cargo test --workspace --locked
+  cargo build --release -p hop --locked
+
+  # macOS / Linux (только кросс-платформенное ядро hop-core)
+  cargo test -p hop-core --locked
+  cargo build --release -p hop-core --locked
   ```
 - **Другие платформы (macOS, Linux, iOS, Android):** перед началом работы обязательно прочитайте [PORTING.md](PORTING.md) — там описаны порты (`1400`, `1414`, `1402`, `1403`, `1411`, `1413`), форматы ссылок, маршрутизация `sing-box 1.14+` и схемы `settings.json` / `servers.json`.
 
 ## 2. Структура репозитория для новых платформ
 
-- `app/` — текущее Windows-приложение на Rust.
+- `hop-core/` — общее кросс-платформенное ядро на Rust (`hy2.rs`, `vless.rs`, `trojan.rs`, `singbox_config.rs`, `settings.rs`, `checker.rs`, `pac.rs`, `state.rs`, `applog.rs`, `paths.rs`, `core.rs`).
+- `app/` — текущее Windows-приложение на Rust и платформенная обвязка.
 - `scripts/` — общие скрипты (серверный `setup-vps.sh`, консольный `hop-unix.sh`, упаковка релизов).
 - Новые нативные клиенты размещайте в `platforms/<os>/` (например, `platforms/macos/`, `platforms/linux/`, `platforms/ios/`, `platforms/android/`), чтобы сборка и зависимости одной ОС не мешали другим.
-- Кросс-платформенные модули Rust (`hy2.rs`, `vless.rs`, `trojan.rs`, `singbox_config.rs`, `settings.rs`, `checker.rs`) старайтесь переиспользовать или строго соблюдать их контракты.
+- Кросс-платформенное ядро `hop-core` (`hop-core/src/`) старайтесь переиспользовать напрямую или строго соблюдать его контракты.
 
 ## 3. Как предлагать изменения (PR)
 
@@ -25,13 +30,13 @@
 2. Один PR — одна законченная задача.
 3. Не включайте в PR личные конфиги, ключи и ссылки на свои серверы (`config/`, `logs/`, `*.bak*`).
 4. Убедитесь, что в GitHub Actions проходит workflow **CI** (`.github/workflows/ci.yml`).
-5. Для изменений в `app/` проверьте локально `cargo test --locked`, а для правок в `scripts/*.sh` — синтаксис через `bash -n`.
+5. Для изменений в `hop-core/` и `app/` проверьте локально: на Windows — `cargo test --workspace --locked` и `cargo build --release -p hop --locked`; на macOS и Linux — `cargo test -p hop-core --locked` и `cargo build --release -p hop-core --locked`. Для правок в `scripts/*.sh` проверьте синтаксис через `bash -n`.
 
 ## 4. Версионирование и релизы
 
 Проект использует семантическое версионирование (**SemVer**): `vMAJOR.MINOR.PATCH` (например, `v1.0.0`, `v1.1.0`, `v1.1.1`).
 
-- Перед выпуском версии обновляется `version` в `app/Cargo.toml` (и версии нативных клиентов, когда они появятся).
+- Перед выпуском версии обновляется `version` в `app/Cargo.toml` и `hop-core/Cargo.toml` (и версии нативных клиентов, когда они появятся).
 - Релиз собирается автоматически workflow `.github/workflows/release.yml` при пуше Git-тега `v*`:
   ```bash
   git tag v1.1.0

@@ -978,17 +978,27 @@ name = "hop"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "chrono",
- "getrandom 0.4.3",
+ "hop-core",
  "notify-rust",
  "serde",
  "serde_json",
  "tao",
  "tray-icon",
- "ureq",
- "url",
  "windows",
  "winreg",
+]
+
+[[package]]
+name = "hop-core"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
 ]
 
 [[package]]

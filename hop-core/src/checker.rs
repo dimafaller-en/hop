@@ -10,8 +10,7 @@ use anyhow::{Result, bail};
 use serde_json::json;
 
 use crate::applog::log;
-use crate::core::Shared;
-use crate::netif;
+use crate::core::{can_use_sysproxy, Shared};
 use crate::settings::{CheckTargets, ExitSetting};
 use crate::singbox_config::{self, Options, PORT_CLASH, SELECTORS};
 use crate::state::{ExitCheck, ExitKind, Notice, ProbeResult, Verdict};
@@ -235,7 +234,7 @@ fn refresh_network(shared: &Shared) {
     if own.is_none() && udp.is_none() {
         return;
     }
-    let iface = netif::physical_default_interface();
+    let iface = shared.platform.physical_default_interface();
     if *shared.bound_iface.lock().unwrap() == iface {
         return;
     }
@@ -244,24 +243,33 @@ fn refresh_network(shared: &Shared) {
         let st = shared.settings.lock().unwrap();
         (st.main_port, st.antigravity_port, st.effective_domains())
     };
-    let cfg = singbox_config::build(&Options {
-        own: own.as_ref(),
-        own_udp: udp.as_ref(),
-        default_exit: snap.current,
-        secret: &shared.secret,
-        bind_interface: iface.as_deref(),
-        main_port,
-        antigravity_port,
-        custom_domains: &domains,
-    });
+    let cfg = match singbox_config::build_for_paths(
+        &Options {
+            own: own.as_ref(),
+            own_udp: udp.as_ref(),
+            default_exit: snap.current,
+            secret: &shared.secret,
+            bind_interface: iface.as_deref(),
+            main_port,
+            antigravity_port,
+            custom_domains: &domains,
+        },
+        &shared.paths,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            log(format!("сеть: не удалось собрать конфиг: {e}"));
+            return;
+        }
+    };
     if let Err(e) = singbox_config::write_and_check(&shared.paths, &cfg) {
         log(format!("сеть: новый конфиг не принят: {e}"));
         return;
     }
     *shared.bound_iface.lock().unwrap() = iface.clone();
     crate::core::log_iface(&iface);
-    if let Some(f) = shared.restart.lock().unwrap().as_ref() {
-        f();
+    if let Some(sup) = shared.supervisor.get() {
+        sup.restart();
     }
 }
 
@@ -329,11 +337,11 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
 
         {
             let _sp = shared.sysproxy_lock.lock().unwrap();
-            if shared.pac_up.load(Ordering::SeqCst)
+            if can_use_sysproxy(shared)
                 && shared.settings.lock().unwrap().system_proxy
-                && (reapply || !crate::sysproxy::is_applied())
+                && (reapply || !shared.platform.sysproxy_is_applied())
             {
-                match crate::sysproxy::apply(&shared.paths) {
+                match shared.platform.sysproxy_apply(&shared.paths) {
                     Ok(()) => log(if reapply {
                         "системный прокси: включён"
                     } else {

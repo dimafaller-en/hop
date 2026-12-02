@@ -1,18 +1,15 @@
 //! Генерация config/sing-box.json.
 
-use std::os::windows::process::CommandExt;
 use std::process::Command;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::hy2::Hy2Link;
-use crate::paths::Paths;
+use crate::paths::CorePaths;
 use crate::settings::write_atomic;
 use crate::state::ExitKind;
 use crate::trojan::TcpLink;
-
-pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const DEFAULT_MAIN_PORT: u16 = 1400;
 pub const PORT_CLASH: u16 = 1402;
@@ -256,18 +253,48 @@ pub fn random_secret() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Построить конфиг и подставить путь к журналу `paths.sing_box_log()`,
+/// если `logs_dir` отличается от стандартного `<data_dir>/logs`.
+pub fn build_for_paths(o: &Options, paths: &CorePaths) -> Result<Value> {
+    let mut cfg = build(o);
+    if paths.logs_dir != paths.data_dir.join("logs") {
+        let log_path = std::path::absolute(paths.sing_box_log())?;
+        let Some(log_str) = log_path.to_str() else {
+            bail!(
+                "путь к журналу содержит некорректные символы UTF-8: {}",
+                log_path.display()
+            );
+        };
+        cfg["log"]["output"] = json!(log_str);
+    }
+    Ok(cfg)
+}
+
 /// Записать новый файл, проверить `sing-box check`, при успехе заменить рабочий конфиг.
 /// При ошибке старый конфиг остаётся.
-pub fn write_and_check(paths: &Paths, cfg: &Value) -> Result<()> {
+pub fn write_and_check(paths: &CorePaths, cfg: &Value) -> Result<()> {
     let new = paths.sing_box_config_new();
     write_atomic(&new, serde_json::to_string_pretty(cfg)?.as_bytes())?;
-    let out = Command::new(paths.sing_box_exe())
-        .arg("check")
+    std::fs::create_dir_all(&paths.data_dir)?;
+    let data_dir = std::path::absolute(&paths.data_dir)?;
+    let new_abs = std::path::absolute(&new)?;
+    let exe = if paths.sing_box_exe.components().count() > 1 {
+        std::path::absolute(&paths.sing_box_exe)?
+    } else {
+        paths.sing_box_exe.clone()
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg("check")
         .arg("-c")
-        .arg(&new)
-        .current_dir(&paths.data_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .arg(&new_abs)
+        .current_dir(&data_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output();
     let out = match out {
         Ok(o) => o,
         Err(e) => {
@@ -376,5 +403,27 @@ mod tests {
         assert!(via_tailscale("node.example.ts.net"));
         assert!(via_tailscale("100.64.0.1") && via_tailscale("100.127.255.255"));
         assert!(!via_tailscale("100.128.0.1") && !via_tailscale("198.51.100.10") && !via_tailscale("example.com"));
+    }
+
+    #[test]
+    fn build_for_paths_uses_custom_logs_dir() {
+        let opts = Options {
+            own: None,
+            own_udp: None,
+            default_exit: None,
+            secret: "s",
+            bind_interface: None,
+            main_port: DEFAULT_MAIN_PORT,
+            antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
+            custom_domains: &[],
+        };
+        let std_paths = CorePaths::from_home("hop-data");
+        let std_cfg = build_for_paths(&opts, &std_paths).unwrap();
+        assert_eq!(std_cfg["log"]["output"], "logs/sing-box.log");
+
+        let custom_paths = CorePaths::new("hop-data", "hop-cfg", "custom-logs", "sing-box");
+        let custom_cfg = build_for_paths(&opts, &custom_paths).unwrap();
+        let expected = std::path::absolute(custom_paths.sing_box_log()).unwrap();
+        assert_eq!(custom_cfg["log"]["output"], expected.to_string_lossy().as_ref());
     }
 }

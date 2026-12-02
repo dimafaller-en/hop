@@ -4,28 +4,37 @@
 
 ## 1. Что уже есть в репозитории
 
-- **`app/src/` (Rust, edition 2024)** — основная логика уже отделена от Windows UI (`main.rs`, `view.rs`, `dialog.rs`, `popover.rs`, `logview.rs`):
-  - Парсеры ссылок: `hy2.rs`, `vless.rs`, `trojan.rs` — кросс-платформенные.
-  - Генератор конфигурации `sing-box`: `singbox_config.rs` (привязка к Windows только в `CREATE_NO_WINDOW` при вызове `sing-box check`).
+Репозиторий устроен как Cargo workspace из двух крейтов: кросс-платформенного ядра `hop-core/` и Windows-клиента `app/`.
+
+- **`hop-core/src/` (Rust, edition 2024)** — переиспользуемое ядро без UI и ОС-специфики:
+  - Парсеры ссылок: `hy2.rs`, `vless.rs`, `trojan.rs`.
+  - Генератор конфигурации `sing-box`: `singbox_config.rs`.
   - Настройки и валидация портов: `settings.rs`.
   - Проверка выходов и автопереключение через Clash API: `checker.rs`.
-  - Платформо-зависимые модули (под замену на вашей ОС): `netif.rs` (выбор физического интерфейса), `sysproxy.rs` (системный прокси / PAC), `autorun.rs` (автозапуск), `supervisor.rs` / `paths.rs` (пути и запуск процесса).
+  - Логика PAC-файла (`proxy.pac`), состояние, пути и журнал: `pac.rs`, `state.rs`, `paths.rs` (`CorePaths`), `applog.rs`.
+  - Оркестратор ядра и платформенные абстракции: `core.rs` (`Core` и трейты `Platform` / `SingBoxController`).
+- **`hop-core/tests/singbox_check.rs`** — интеграционный тест проверки сгенерированного конфига через `sing-box check`.
+- **`app/src/` (Rust, edition 2024)** — только Windows-клиент и платформенная обвязка (под замену на вашей ОС):
+  - Windows UI: `main.rs`, `view.rs`, `dialog.rs`, `popover.rs`, `logview.rs`.
+  - Платформенные модули: `netif.rs` (выбор физического интерфейса), `sysproxy.rs` (системный прокси / PAC), `autorun.rs` (автозапуск), `supervisor.rs` (запуск процесса `sing-box`), `paths.rs` (пути Windows-клиента), `platform.rs` (реализация трейтов ядра для Windows).
 - **`scripts/hop-unix.sh`** — рабочая консольная реализация для macOS (`launchd`) и Linux (`systemd --user`), на которую можно опираться при работе с путями, службами и запуском `sing-box`.
 
-Если вы пишете на Rust (например, под macOS или Linux), модули парсинга, `settings.rs`, `singbox_config.rs` и `checker.rs` можно переиспользовать напрямую, вынеся Windows-вызовы за `#[cfg(windows)]`.
+Если вы пишете нативный Rust-клиент под macOS или Linux, можно подключить крейт `hop-core` и запускать ядро через `hop_core::Core::start(CorePaths, Arc<dyn Platform>)` или использовать отдельные модули (`hy2`, `vless`, `trojan`, `settings`, `singbox_config`, `checker`, `pac`) напрямую.
 
 ### Карта файлов (куда смотреть при разработке)
 
 | Подсистема | Файл в репозитории |
 | --- | --- |
-| Парсинг `hysteria2://`, `vless://`, `trojan://` | `app/src/hy2.rs`, `app/src/vless.rs`, `app/src/trojan.rs` |
-| Генерация `sing-box.json` и списки доменов | `app/src/singbox_config.rs` |
-| Интеграционная проверка конфига через `sing-box check` | `app/tests/singbox_check.rs` |
-| Настройки, пресеты и валидация портов | `app/src/settings.rs` |
-| Проверка выходов и Clash API (`PUT /proxies/{group}`) | `app/src/checker.rs` |
-| Логика PAC-файла (`proxy.pac`) | `app/src/pac.rs` |
+| Парсинг `hysteria2://`, `vless://`, `trojan://` | `hop-core/src/hy2.rs`, `hop-core/src/vless.rs`, `hop-core/src/trojan.rs` |
+| Генерация `sing-box.json` и списки доменов | `hop-core/src/singbox_config.rs` |
+| Интеграционная проверка конфига через `sing-box check` | `hop-core/tests/singbox_check.rs` |
+| Настройки, пресеты и валидация портов | `hop-core/src/settings.rs` |
+| Проверка выходов и Clash API (`PUT /proxies/{group}`) | `hop-core/src/checker.rs` |
+| Логика PAC-файла (`proxy.pac`) | `hop-core/src/pac.rs` |
+| Состояние, журнал и пути ядра (`CorePaths`) | `hop-core/src/state.rs`, `hop-core/src/applog.rs`, `hop-core/src/paths.rs` |
+| Ядро `Core` и трейты `Platform` / `SingBoxController` | `hop-core/src/core.rs` |
 | Консольный эталон для macOS / Linux | `scripts/hop-unix.sh` |
-| Windows UI (не переносить на другие ОС) | `app/src/main.rs`, `view.rs`, `dialog.rs`, `popover.rs`, `logview.rs` |
+| Windows-клиент и платформенная обвязка (не переносить на другие ОС) | `app/src/main.rs`, `view.rs`, `dialog.rs`, `popover.rs`, `logview.rs`, `netif.rs`, `sysproxy.rs`, `autorun.rs`, `supervisor.rs`, `paths.rs`, `platform.rs` |
 
 ## 2. Поддерживаемые форматы серверных ссылок
 
@@ -43,7 +52,7 @@
 
 Hop управляет одним процессом `sing-box` (в проекте используется `1.14.4`) и перед запуском проверяет сгенерированный конфиг командой `sing-box check -c <config>`.
 
-> **Важно для генерации конфига:** в `sing-box 1.14+` изменился формат полей `dns`, `sniff` (через `route.rules` action `sniff`, а не в `inbounds`) и `route.default_domain_resolver`. Не используйте устаревший синтаксис `sing-box 1.8/1.10` — берите точную структуру JSON из `app/src/singbox_config.rs` и проверяйте результат через `sing-box check` (пример в `app/tests/singbox_check.rs`).
+> **Важно для генерации конфига:** в `sing-box 1.14+` изменился формат полей `dns`, `sniff` (через `route.rules` action `sniff`, а не в `inbounds`) и `route.default_domain_resolver`. Не используйте устаревший синтаксис `sing-box 1.8/1.10` — берите точную структуру JSON из `hop-core/src/singbox_config.rs` и проверяйте результат через `sing-box check` (пример в `hop-core/tests/singbox_check.rs`).
 
 ### Порты по умолчанию
 
@@ -72,7 +81,7 @@ Hop управляет одним процессом `sing-box` (в проект
 
 ## 4. Проверка выходов и автопереключение
 
-Логика из `app/src/checker.rs`:
+Логика из `hop-core/src/checker.rs`:
 
 1. **Пробы сервисов** выполняются параллельно через локальный HTTP-прокси проверяемого выхода (`127.0.0.1:1411` или `127.0.0.1:1413`) с таймаутом 10 секунд и без редиректов:
    - **Anthropic:** `GET https://api.anthropic.com/v1/messages`

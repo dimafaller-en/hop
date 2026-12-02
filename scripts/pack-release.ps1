@@ -8,14 +8,9 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     if (-not $SkipBuild) {
-        Push-Location (Join-Path $root 'app')
-        try {
-            cargo build --release
-            if ($LASTEXITCODE -ne 0) { throw 'Сборка cargo build --release завершилась с ошибкой.' }
-        } finally {
-            Pop-Location
-        }
-        Copy-Item (Join-Path $root 'app\target\release\Hop.exe') (Join-Path $root 'Hop.exe') -Force
+        cargo build --release -p hop
+        if ($LASTEXITCODE -ne 0) { throw 'Сборка cargo build --release -p hop завершилась с ошибкой.' }
+        Copy-Item (Join-Path $root 'target\release\Hop.exe') (Join-Path $root 'Hop.exe') -Force
     }
 
     if (-not (Test-Path (Join-Path $root 'Hop.exe'))) {

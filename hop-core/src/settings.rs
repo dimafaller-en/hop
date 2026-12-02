@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -238,16 +240,72 @@ fn clean_domain(raw: &str) -> Result<String> {
     Ok(s)
 }
 
-/// Атомарная запись: временный файл + rename.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Атомарная запись: уникальный временный файл (`create_new`) + rename.
+/// На Unix ограничивает права временного файла режимом `0600` (конфиги содержат секреты).
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        create_private_dir_all(dir)?;
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    fs::write(&tmp, data).with_context(|| format!("запись {}", path.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("замена {}", path.display()))?;
+    tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp_path = Path::new(&tmp);
+    write_private_tmp(tmp_path, data).with_context(|| format!("запись {}", path.display()))?;
+    if let Err(e) = fs::rename(tmp_path, path) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(e).with_context(|| format!("замена {}", path.display()));
+    }
     Ok(())
+}
+
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+pub(crate) fn ensure_private_hop_dir(dir: &Path) -> std::io::Result<()> {
+    create_private_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_private_tmp(tmp: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(tmp)?;
+    let res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(data)
+    })();
+    if res.is_err() {
+        drop(f);
+        let _ = fs::remove_file(tmp);
+    }
+    res
 }
 
 fn load_json<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> T {
@@ -337,5 +395,43 @@ mod tests {
         assert!(validate_ports(1400, 1400).is_err());
         assert!(validate_ports(1402, 1414).is_err());
         assert!(validate_ports(1400, 1403).is_err());
+    }
+
+    #[test]
+    fn write_atomic_overwrites_and_cleans_temp_files() {
+        let dir = std::env::temp_dir().join(format!("hop-atomic-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("config");
+        let target = cfg_dir.join("servers.json");
+
+        write_atomic(&target, br#"{"v":1}"#).unwrap();
+        write_atomic(&target, br#"{"v":2}"#).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"v":2}"#);
+        let entries: Vec<_> = fs::read_dir(&cfg_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["servers.json"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_sets_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hop-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("config");
+        ensure_private_hop_dir(&cfg_dir).unwrap();
+        let target = cfg_dir.join("servers.json");
+
+        write_atomic(&target, br#"{"secret":true}"#).unwrap();
+        let dir_mode = fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

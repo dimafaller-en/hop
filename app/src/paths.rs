@@ -1,7 +1,9 @@
-//! Базовые папки приложения: бинарники рядом с exe, конфиги/логи portable или в %LOCALAPPDATA%\Hop.
+//! Базовые папки Windows-приложения: бинарники рядом с exe, конфиги/логи portable или в %LOCALAPPDATA%\Hop.
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+
+use hop_core::CorePaths;
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -70,34 +72,47 @@ impl Paths {
     pub fn bin(&self) -> PathBuf {
         self.app_dir.join("bin")
     }
+
     pub fn config(&self) -> PathBuf {
         self.data_dir.join("config")
     }
+
     pub fn logs(&self) -> PathBuf {
         self.data_dir.join("logs")
     }
+
     pub fn sing_box_exe(&self) -> PathBuf {
         self.bin().join("sing-box.exe")
     }
-    pub fn sing_box_config(&self) -> PathBuf {
-        self.config().join("sing-box.json")
+
+    pub fn to_core(&self) -> CorePaths {
+        CorePaths::new(
+            self.data_dir.clone(),
+            self.config(),
+            self.logs(),
+            self.sing_box_exe(),
+        )
     }
-    pub fn sing_box_config_new(&self) -> PathBuf {
-        self.config().join("sing-box.new.json")
-    }
-    pub fn settings(&self) -> PathBuf {
-        self.config().join("settings.json")
-    }
-    pub fn servers(&self) -> PathBuf {
-        self.config().join("servers.json")
-    }
-    pub fn app_log(&self) -> PathBuf {
-        self.logs().join("hop.log")
-    }
-    pub fn sing_box_stderr_log(&self) -> PathBuf {
-        self.logs().join("sing-box.stderr.log")
-    }
-    pub fn sing_box_log(&self) -> PathBuf {
-        self.logs().join("sing-box.log")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_core_maps_split_app_and_data_dirs() {
+        let p = Paths {
+            app_dir: PathBuf::from(r"C:\Program Files\Hop"),
+            data_dir: PathBuf::from(r"C:\Users\u\AppData\Local\Hop"),
+        };
+        let core = p.to_core();
+        assert_eq!(core.data_dir, p.data_dir);
+        assert_eq!(core.config(), PathBuf::from(r"C:\Users\u\AppData\Local\Hop\config"));
+        assert_eq!(core.logs(), PathBuf::from(r"C:\Users\u\AppData\Local\Hop\logs"));
+        assert_eq!(core.sing_box_exe(), Path::new(r"C:\Program Files\Hop\bin\sing-box.exe"));
+
+        let home = Paths::from_home(r"D:\Portable\Hop");
+        let core_home = home.to_core();
+        assert_eq!(core_home, CorePaths::from_home(r"D:\Portable\Hop"));
     }
 }

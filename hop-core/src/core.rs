@@ -3,7 +3,7 @@
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Result, bail};
@@ -11,17 +11,41 @@ use anyhow::{Result, bail};
 use crate::applog::{self, log};
 use crate::checker::{self, Msg};
 use crate::hy2::{self, Hy2Link};
-use crate::netif;
-use crate::pac;
-use crate::paths::Paths;
+use crate::pac::{self, PacServer};
+use crate::paths::CorePaths;
 use crate::settings::{
-    CheckTargets, DomainPresets, ExitSetting, OwnServer, Servers, Settings, validate_ports,
+    CheckTargets, DomainPresets, ExitSetting, OwnServer, Servers, Settings,
+    ensure_private_hop_dir, validate_ports,
 };
 use crate::singbox_config::{self, Options, PORT_CLASH};
 use crate::state::{Event, ExitKind, Notice, Snapshot, State};
-use crate::supervisor::Supervisor;
-use crate::sysproxy;
 use crate::trojan::TcpLink;
+
+/// Управление процессом `sing-box` со стороны платформенного слоя.
+pub trait SingBoxController: Send + Sync {
+    fn set_ports(&self, ports: Vec<u16>);
+    fn restart(&self);
+    fn pause(&self);
+    fn stop(&self);
+}
+
+/// Платформенные операции, передаваемые в ядро (`Core::start`).
+pub trait Platform: Send + Sync + 'static {
+    fn physical_default_interface(&self) -> Option<String> { None }
+    fn supports_sysproxy(&self) -> bool { false }
+    fn sysproxy_is_applied(&self) -> bool { false }
+    fn sysproxy_apply(&self, _paths: &CorePaths) -> Result<()> { Ok(()) }
+    fn sysproxy_restore(&self, _paths: &CorePaths, _main_port: u16) -> Result<()> { Ok(()) }
+    fn needs_pac_server(&self) -> bool { true }
+    fn start_supervisor(
+        &self,
+        paths: CorePaths,
+        state: Arc<State>,
+        blocked: bool,
+        ports: Vec<u16>,
+        on_ready: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Arc<dyn SingBoxController>>;
+}
 
 /// Данные формы «Настройки Hop».
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +61,8 @@ pub struct UserConfig {
 
 /// Общие данные для потоков ядра.
 pub struct Shared {
-    pub paths: Paths,
+    pub paths: CorePaths,
+    pub platform: Arc<dyn Platform>,
     pub state: Arc<State>,
     /// Секрет clash API (на этот запуск).
     pub secret: String,
@@ -46,7 +71,7 @@ pub struct Shared {
     pub switch_lock: Mutex<()>,
     /// Сериализует запись конфигов/серверов и перегенерацию sing-box.json.
     pub server_lock: Mutex<()>,
-    /// Сериализует операции с WinINET и флагом system_proxy.
+    /// Сериализует операции с системным прокси и флагом system_proxy.
     pub sysproxy_lock: Mutex<()>,
     /// Выбор селекторов не подтверждён (PUT упал частично): надо выставить заново.
     pub unconfirmed: AtomicBool,
@@ -56,10 +81,15 @@ pub struct Shared {
     pub pac_up: AtomicBool,
     /// Актуальное содержимое /proxy.pac.
     pub pac_body: Arc<Mutex<String>>,
-    /// Перезапуск sing-box (ставится после старта supervisor).
-    pub restart: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Контроллер процесса sing-box (ставится после старта supervisor).
+    pub supervisor: OnceLock<Arc<dyn SingBoxController>>,
     /// Монотонный номер конфигурации: проверки со старым номером отбрасываются.
     pub config_gen: AtomicU64,
+}
+
+pub(crate) fn can_use_sysproxy(shared: &Shared) -> bool {
+    shared.platform.supports_sysproxy()
+        && (!shared.platform.needs_pac_server() || shared.pac_up.load(Ordering::SeqCst))
 }
 
 /// Строка журнала о выбранном адаптере.
@@ -72,7 +102,8 @@ pub fn log_iface(iface: &Option<String>) {
 
 pub struct Core {
     shared: Arc<Shared>,
-    supervisor: Supervisor,
+    supervisor: Arc<dyn SingBoxController>,
+    pac: Mutex<Option<PacServer>>,
     tx: Sender<Msg>,
     checker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -116,20 +147,21 @@ fn supervisor_ports(main_port: u16, antigravity_port: u16) -> Vec<u16> {
 }
 
 impl Core {
-    /// Запуск: проверка бинарников, журнал, настройки, конфиг sing-box, процессы, проверки.
-    pub fn start(paths: Paths) -> Result<Core> {
-        if !paths.sing_box_exe().is_file() {
+    /// Запуск: проверка бинарника, журнал, настройки, конфиг sing-box, процессы, проверки.
+    pub fn start(paths: CorePaths, platform: Arc<dyn Platform>) -> Result<Core> {
+        if paths.sing_box_exe.components().count() > 1 && !paths.sing_box_exe.is_file() {
             bail!(
-                "Не найден файл bin\\sing-box.exe ({}).\nРаспакуйте архив Hop полностью, вместе с папкой bin.",
-                paths.sing_box_exe().display()
+                "Не найден бинарник sing-box ({}).",
+                paths.sing_box_exe.display()
             );
         }
-        fs::create_dir_all(paths.logs())?;
-        fs::create_dir_all(paths.config())?;
+        fs::create_dir_all(&paths.data_dir)?;
+        ensure_private_hop_dir(&paths.logs())?;
+        ensure_private_hop_dir(&paths.config())?;
         applog::init(&paths.app_log());
         log(format!(
-            "старт Hop, бинарники {}, данные {}",
-            paths.app_dir.display(),
+            "старт Hop, бинарник {}, данные {}",
+            paths.sing_box_exe.display(),
             paths.data_dir.display()
         ));
 
@@ -154,7 +186,7 @@ impl Core {
         state.update(|s| s.current = default_exit);
 
         let iface = if has_any {
-            let i = netif::physical_default_interface();
+            let i = platform.physical_default_interface();
             log_iface(&i);
             i
         } else {
@@ -164,17 +196,21 @@ impl Core {
         let domains = settings.effective_domains();
         let mut blocked = !has_any;
         if has_any {
-            let cfg = singbox_config::build(&Options {
-                own: own.as_ref(),
-                own_udp: own_udp.as_ref(),
-                default_exit,
-                secret: &secret,
-                bind_interface: iface.as_deref(),
-                main_port: settings.main_port,
-                antigravity_port: settings.antigravity_port,
-                custom_domains: &domains,
-            });
-            if let Err(e) = singbox_config::write_and_check(&paths, &cfg) {
+            let cfg_res = singbox_config::build_for_paths(
+                &Options {
+                    own: own.as_ref(),
+                    own_udp: own_udp.as_ref(),
+                    default_exit,
+                    secret: &secret,
+                    bind_interface: iface.as_deref(),
+                    main_port: settings.main_port,
+                    antigravity_port: settings.antigravity_port,
+                    custom_domains: &domains,
+                },
+                &paths,
+            )
+            .and_then(|cfg| singbox_config::write_and_check(&paths, &cfg));
+            if let Err(e) = cfg_res {
                 blocked = true;
                 log(format!("конфиг sing-box не принят, sing-box не запускаю: {e}"));
                 state.update(|s| s.config_error = Some(e.to_string()));
@@ -188,6 +224,7 @@ impl Core {
         let ports = supervisor_ports(settings.main_port, settings.antigravity_port);
         let shared = Arc::new(Shared {
             paths: paths.clone(),
+            platform: platform.clone(),
             state: state.clone(),
             secret,
             settings: Mutex::new(settings),
@@ -199,17 +236,22 @@ impl Core {
             bound_iface: Mutex::new(iface),
             pac_up: AtomicBool::new(false),
             pac_body: pac_body.clone(),
-            restart: Mutex::new(None),
+            supervisor: OnceLock::new(),
             config_gen: AtomicU64::new(1),
         });
 
-        if pac::start(pac_body) {
+        let pac = if platform.needs_pac_server() {
+            pac::start(pac_body)
+        } else {
+            None
+        };
+        if pac.is_some() {
             shared.pac_up.store(true, Ordering::SeqCst);
         }
 
         let (tx, handle) = checker::spawn(shared.clone());
         let tx2 = Mutex::new(tx.clone());
-        let supervisor = Supervisor::start(
+        let supervisor = match platform.start_supervisor(
             paths,
             state,
             blocked,
@@ -217,17 +259,29 @@ impl Core {
             Box::new(move || {
                 let _ = tx2.lock().unwrap().send(Msg::SingboxReady);
             }),
-        )?;
-        *shared.restart.lock().unwrap() = Some(supervisor.restart_fn());
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx.send(Msg::Stop);
+                let _ = handle.join();
+                if let Some(p) = pac {
+                    p.stop();
+                }
+                shared.pac_up.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+        let _ = shared.supervisor.set(supervisor.clone());
         Ok(Core {
             shared,
             supervisor,
+            pac: Mutex::new(pac),
             tx,
             checker: Mutex::new(Some(handle)),
         })
     }
 
-    pub fn paths(&self) -> &Paths {
+    pub fn paths(&self) -> &CorePaths {
         &self.shared.paths
     }
 
@@ -337,12 +391,16 @@ impl Core {
                 pac::pac_text(input.main_port, &effective_domains);
             self.supervisor
                 .set_ports(supervisor_ports(input.main_port, input.antigravity_port));
-            self.supervisor.pause_singbox();
+            self.supervisor.pause();
             let _ = fs::remove_file(self.shared.paths.sing_box_config());
             {
                 let _sp = self.shared.sysproxy_lock.lock().unwrap();
-                if self.shared.pac_up.load(Ordering::SeqCst) && sysproxy::is_applied() {
-                    if let Err(e) = sysproxy::restore(&self.shared.paths, old_main_port) {
+                if can_use_sysproxy(&self.shared) && self.shared.platform.sysproxy_is_applied() {
+                    if let Err(e) = self
+                        .shared
+                        .platform
+                        .sysproxy_restore(&self.shared.paths, old_main_port)
+                    {
                         log(format!("системный прокси не возвращён: {e}"));
                     } else {
                         log("системный прокси: выключен (нет настроенных серверов)");
@@ -366,17 +424,20 @@ impl Core {
         }
 
         let default_exit = pick_default_exit(next_exit, own_parsed.is_some(), udp_parsed.is_some());
-        let iface = netif::physical_default_interface();
-        let cfg = singbox_config::build(&Options {
-            own: own_parsed.as_ref(),
-            own_udp: udp_parsed.as_ref(),
-            default_exit,
-            secret: &self.shared.secret,
-            bind_interface: iface.as_deref(),
-            main_port: input.main_port,
-            antigravity_port: input.antigravity_port,
-            custom_domains: &effective_domains,
-        });
+        let iface = self.shared.platform.physical_default_interface();
+        let cfg = singbox_config::build_for_paths(
+            &Options {
+                own: own_parsed.as_ref(),
+                own_udp: udp_parsed.as_ref(),
+                default_exit,
+                secret: &self.shared.secret,
+                bind_interface: iface.as_deref(),
+                main_port: input.main_port,
+                antigravity_port: input.antigravity_port,
+                custom_domains: &effective_domains,
+            },
+            &self.shared.paths,
+        )?;
         let old_sb = fs::read(self.shared.paths.sing_box_config()).ok();
         let restore_sb = |old: &Option<Vec<u8>>| {
             let p = self.shared.paths.sing_box_config();
@@ -429,7 +490,7 @@ impl Core {
         }
         self.supervisor
             .set_ports(supervisor_ports(input.main_port, input.antigravity_port));
-        self.supervisor.restart_singbox();
+        self.supervisor.restart();
 
         let own_name = new_servers.own.map(|s| s.name);
         let udp_name = new_servers.own_udp.map(|s| s.name);
@@ -496,22 +557,27 @@ impl Core {
 
     /// Галочка «Системный прокси для ИИ»: apply/restore и запись в settings.json.
     pub fn set_system_proxy(&self, on: bool) -> Result<()> {
+        if on && !self.shared.platform.supports_sysproxy() {
+            bail!("Системный прокси не поддерживается на этой платформе");
+        }
         let _sp = self.shared.sysproxy_lock.lock().unwrap();
         let main_port = self.shared.settings.lock().unwrap().main_port;
         let snap = self.shared.state.snapshot();
         if on {
-            if !self.shared.pac_up.load(Ordering::SeqCst) {
+            if self.shared.platform.needs_pac_server() && !self.shared.pac_up.load(Ordering::SeqCst) {
                 bail!("PAC-сервер не запущен (порт 1403 занят)");
             }
             if snap.has_any() && snap.singbox.ready {
-                sysproxy::apply(&self.shared.paths)?;
+                self.shared.platform.sysproxy_apply(&self.shared.paths)?;
                 log("системный прокси: включён");
             } else {
                 log("системный прокси: включится после запуска сервера");
             }
-        } else {
-            if sysproxy::is_applied() {
-                sysproxy::restore(&self.shared.paths, main_port)?;
+        } else if self.shared.platform.supports_sysproxy() {
+            if self.shared.platform.sysproxy_is_applied() {
+                self.shared
+                    .platform
+                    .sysproxy_restore(&self.shared.paths, main_port)?;
             }
             log("системный прокси: выключен, прежняя настройка возвращена");
         }
@@ -531,12 +597,20 @@ impl Core {
         self.supervisor.stop();
         let _sp = self.shared.sysproxy_lock.lock().unwrap();
         let main_port = self.shared.settings.lock().unwrap().main_port;
-        if self.shared.pac_up.load(Ordering::SeqCst) && sysproxy::is_applied() {
-            match sysproxy::restore(&self.shared.paths, main_port) {
+        if can_use_sysproxy(&self.shared) && self.shared.platform.sysproxy_is_applied() {
+            match self
+                .shared
+                .platform
+                .sysproxy_restore(&self.shared.paths, main_port)
+            {
                 Ok(()) => log("системный прокси: выключен, прежняя настройка возвращена"),
                 Err(e) => log(format!("системный прокси не возвращён: {e}")),
             }
         }
+        if let Some(p) = self.pac.lock().unwrap().take() {
+            p.stop();
+        }
+        self.shared.pac_up.store(false, Ordering::SeqCst);
         log("остановлено");
     }
 }
@@ -546,5 +620,269 @@ impl Drop for Core {
         if self.checker.lock().unwrap().is_some() {
             self.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::state::Level;
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "hop-core-test-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[derive(Default)]
+    struct MockController {
+        ports: Mutex<Vec<Vec<u16>>>,
+        restart_calls: AtomicUsize,
+        pause_calls: AtomicUsize,
+        stop_calls: AtomicUsize,
+    }
+
+    impl SingBoxController for MockController {
+        fn set_ports(&self, ports: Vec<u16>) {
+            self.ports.lock().unwrap().push(ports);
+        }
+
+        fn restart(&self) {
+            self.restart_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn pause(&self) {
+            self.pause_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn stop(&self) {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct MockPlatform {
+        controller: Arc<MockController>,
+        fail_supervisor: bool,
+        start_blocked: Mutex<Option<bool>>,
+        start_ports: Mutex<Option<Vec<u16>>>,
+        sysproxy_calls: AtomicUsize,
+    }
+
+    impl MockPlatform {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                controller: Arc::new(MockController::default()),
+                fail_supervisor: false,
+                start_blocked: Mutex::new(None),
+                start_ports: Mutex::new(None),
+                sysproxy_calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn failing() -> Arc<Self> {
+            Arc::new(Self {
+                controller: Arc::new(MockController::default()),
+                fail_supervisor: true,
+                start_blocked: Mutex::new(None),
+                start_ports: Mutex::new(None),
+                sysproxy_calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl Platform for MockPlatform {
+        fn supports_sysproxy(&self) -> bool {
+            false
+        }
+
+        fn sysproxy_is_applied(&self) -> bool {
+            self.sysproxy_calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+
+        fn sysproxy_apply(&self, _paths: &CorePaths) -> Result<()> {
+            self.sysproxy_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn sysproxy_restore(&self, _paths: &CorePaths, _main_port: u16) -> Result<()> {
+            self.sysproxy_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn needs_pac_server(&self) -> bool {
+            false
+        }
+
+        fn start_supervisor(
+            &self,
+            _paths: CorePaths,
+            _state: Arc<State>,
+            blocked: bool,
+            ports: Vec<u16>,
+            _on_ready: Box<dyn Fn() + Send + Sync>,
+        ) -> Result<Arc<dyn SingBoxController>> {
+            if self.fail_supervisor {
+                bail!("mock supervisor failed");
+            }
+            *self.start_blocked.lock().unwrap() = Some(blocked);
+            *self.start_ports.lock().unwrap() = Some(ports);
+            Ok(self.controller.clone())
+        }
+    }
+
+    #[test]
+    fn start_without_servers_and_shutdown() {
+        let dir = temp_dir("empty");
+        let paths = CorePaths::with_data_and_bin(&dir, "nonexistent-sing-box-bin");
+        let platform = MockPlatform::new();
+
+        let core = Core::start(paths, platform.clone()).unwrap();
+        let snap = core.snapshot();
+        assert!(!snap.has_any());
+        assert_eq!(snap.current, None);
+        assert_eq!(snap.config_error, None);
+        assert_eq!(snap.level(), Level::Gray);
+        assert_eq!(*platform.start_blocked.lock().unwrap(), Some(true));
+        assert_eq!(*platform.start_ports.lock().unwrap(), Some(vec![1400, 1414, PORT_CLASH]));
+
+        core.shutdown();
+        assert_eq!(platform.controller.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.sysproxy_calls.load(Ordering::SeqCst), 0);
+        drop(core);
+        assert_eq!(platform.controller.stop_calls.load(Ordering::SeqCst), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_checks_multi_component_sing_box_exe_and_supervisor_error() {
+        let dir = temp_dir("missing-bin");
+        let missing = CorePaths::from_home(&dir);
+        let err = Core::start(missing, MockPlatform::new())
+            .err()
+            .expect("expected missing binary error");
+        assert!(err.to_string().contains("sing-box"));
+
+        let paths = CorePaths::with_data_and_bin(&dir, "nonexistent-sing-box-bin");
+        let err = Core::start(paths, MockPlatform::failing())
+            .err()
+            .expect("expected supervisor error");
+        assert!(err.to_string().contains("mock supervisor failed"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_config_validates_and_clears_servers() {
+        let dir = temp_dir("save-config");
+        let paths = CorePaths::with_data_and_bin(&dir, "nonexistent-sing-box-bin");
+        let platform = MockPlatform::new();
+        let core = Core::start(paths.clone(), platform.clone()).unwrap();
+
+        let mut bad_port = core.current_config();
+        bad_port.main_port = 80;
+        assert!(core.save_config(bad_port).is_err());
+
+        let mut dup_port = core.current_config();
+        dup_port.main_port = 1500;
+        dup_port.antigravity_port = 1500;
+        assert!(core.save_config(dup_port).is_err());
+
+        let mut no_targets = core.current_config();
+        no_targets.check_targets = CheckTargets {
+            anthropic: false,
+            openai: false,
+            antigravity: false,
+        };
+        assert!(core.save_config(no_targets).is_err());
+
+        let mut bad_link = core.current_config();
+        bad_link.own_link = "http://invalid".into();
+        assert!(core.save_config(bad_link).is_err());
+
+        fs::write(paths.sing_box_config(), b"{}").unwrap();
+        let mut clear = core.current_config();
+        clear.own_link.clear();
+        clear.udp_link.clear();
+        clear.main_port = 1500;
+        clear.antigravity_port = 1514;
+        clear.presets.gemini = true;
+        clear.custom_domains = vec!["example.org".into()];
+        clear.check_targets = CheckTargets {
+            anthropic: true,
+            openai: false,
+            antigravity: true,
+        };
+        core.save_config(clear).unwrap();
+
+        assert!(!paths.sing_box_config().exists());
+        assert_eq!(platform.controller.pause_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            platform.controller.ports.lock().unwrap().last().cloned(),
+            Some(vec![1500, 1514, PORT_CLASH])
+        );
+        let cur = core.current_config();
+        assert_eq!(cur.main_port, 1500);
+        assert_eq!(cur.antigravity_port, 1514);
+        assert!(cur.presets.gemini);
+        assert_eq!(cur.custom_domains, vec!["example.org".to_string()]);
+        assert_eq!(
+            cur.check_targets,
+            CheckTargets { anthropic: true, openai: false, antigravity: true }
+        );
+        assert_eq!(platform.sysproxy_calls.load(Ordering::SeqCst), 0);
+
+        core.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_exit_and_unsupported_sysproxy() {
+        let dir = temp_dir("exit-sysproxy");
+        let paths = CorePaths::with_data_and_bin(&dir, "nonexistent-sing-box-bin");
+        let platform = MockPlatform::new();
+
+        let core = Core::start(paths.clone(), platform.clone()).unwrap();
+        assert!(core.set_exit(ExitSetting::Own).is_err());
+        assert!(core.set_exit(ExitSetting::OwnUdp).is_err());
+        core.set_exit(ExitSetting::Auto).unwrap();
+
+        assert!(core.set_system_proxy(true).is_err());
+        core.set_system_proxy(false).unwrap();
+        assert!(!core.system_proxy_enabled());
+        assert_eq!(platform.sysproxy_calls.load(Ordering::SeqCst), 0);
+        core.shutdown();
+        drop(core);
+
+        // С сохранённым сервером (и отсутствующим sing-box) Core стартует в blocked, но set_exit работает.
+        let servers = Servers {
+            own: Some(OwnServer {
+                link: "trojan://pw@example.com:443?sni=example.com#srv".into(),
+                name: "srv".into(),
+            }),
+            own_udp: None,
+        };
+        servers.save(&paths.servers()).unwrap();
+
+        let platform2 = MockPlatform::new();
+        let core2 = Core::start(paths, platform2.clone()).unwrap();
+        assert!(core2.snapshot().has_own());
+        assert!(core2.snapshot().config_error.is_some());
+        core2.set_exit(ExitSetting::Own).unwrap();
+        assert_eq!(core2.snapshot().setting, ExitSetting::Own);
+        assert_eq!(core2.snapshot().current, Some(ExitKind::Own));
+        assert!(core2.set_exit(ExitSetting::OwnUdp).is_err());
+
+        core2.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

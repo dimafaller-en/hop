@@ -8,7 +8,7 @@
 [![Release](https://img.shields.io/github/v/release/dimafaller-en/hop?label=release)](https://github.com/dimafaller-en/hop/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20%2F%20Linux%20CLI-0078D4)](PORTING.md)
 [![sing-box](https://img.shields.io/badge/sing--box-1.14.4-22c55e)](https://github.com/SagerNet/sing-box)
-[![Rust](https://img.shields.io/badge/Rust-edition%202024-orange)](app/Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-edition%202024-orange)](Cargo.toml)
 
 Локальный прокси для Windows, который направляет через ваш сервер только сервисы ИИ (Claude, ChatGPT / Codex, Google Antigravity), выбранные пресеты и указанные вами домены. Остальной трафик идёт напрямую. Приложение работает в системном трее поверх `sing-box` и автоматически переключается между UDP и TCP входами при сбоях.
 
@@ -195,12 +195,11 @@ Hop не вмешивается в системный DNS и сам реклам
 
 ### 1. Сборка приложения (`Hop.exe`)
 
-Понадобится Rust (edition 2024, Windows target):
+Понадобится Rust (edition 2024, Windows target). Из корня проекта:
 
 ```powershell
-cd app
-cargo test --locked
-cargo build --release --locked
+cargo test --workspace --locked
+cargo build --release -p hop --locked
 ```
 
 ### 2. Упаковка portable-архива (`Hop-Windows-x64.zip`)

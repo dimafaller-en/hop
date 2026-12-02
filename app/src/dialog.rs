@@ -4,9 +4,8 @@
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hop::Core;
-use hop::core::UserConfig;
-use hop::settings::{CheckTargets, DomainPresets, parse_custom_domains};
+use hop_core::settings::{CheckTargets, DomainPresets, parse_custom_domains};
+use hop_core::{Core, UserConfig};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, LRESULT,
     POINT, RECT, WPARAM,
@@ -84,7 +83,7 @@ impl Drop for OpenGuard {
 
 fn report_open_error(error: impl std::fmt::Display) {
     let message = format!("Не удалось открыть настройки Hop. {error}");
-    hop::applog::log(&message);
+    hop_core::applog::log(&message);
     let text = wide(&message);
     unsafe {
         MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Настройки Hop"), MB_OK | MB_ICONERROR);
@@ -93,7 +92,7 @@ fn report_open_error(error: impl std::fmt::Display) {
 
 /// Открыть окно настроек (если уже открыто — вынести на передний план).
 pub fn open(core: Arc<Core>) {
-    hop::applog::log("Запрошено открытие настроек Hop");
+    hop_core::applog::log("Запрошено открытие настроек Hop");
     loop {
         match HWND_OPEN.compare_exchange(0, OPENING, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => break,
@@ -271,7 +270,7 @@ unsafe fn show_settings(hwnd: HWND, reposition: bool) -> windows::core::Result<(
             )?;
         }
         let _ = SetForegroundWindow(hwnd);
-        hop::applog::log("Окно настроек Hop показано");
+        hop_core::applog::log("Окно настроек Hop показано");
         Ok(())
     }
 }

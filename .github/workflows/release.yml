@@ -25,8 +25,6 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app
 
       - name: Download and verify sing-box
         shell: pwsh
@@ -54,24 +52,14 @@ jobs:
         shell: pwsh
         env:
           HOP_HOME: ${{ github.workspace }}
-        run: |
-          Push-Location app
-          try {
-            cargo test --locked
-          } finally {
-            Pop-Location
-          }
+          HOP_REQUIRE_SING_BOX: "1"
+        run: cargo test --workspace --locked
 
       - name: Build release binary
         shell: pwsh
         run: |
-          Push-Location app
-          try {
-            cargo build --release --locked
-          } finally {
-            Pop-Location
-          }
-          Copy-Item 'app\target\release\Hop.exe' 'Hop.exe' -Force
+          cargo build --release -p hop --locked
+          Copy-Item 'target\release\Hop.exe' 'Hop.exe' -Force
 
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v4

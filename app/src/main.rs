@@ -3,7 +3,12 @@
 mod autorun;
 mod dialog;
 mod logview;
+mod netif;
+mod paths;
+mod platform;
 mod popover;
+mod supervisor;
+mod sysproxy;
 mod view;
 
 use std::path::Path;
@@ -11,11 +16,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hop::Core;
-use hop::applog::log;
-use hop::paths::Paths;
-use hop::settings::ExitSetting;
-use hop::state::{Event, Notice, Snapshot};
+use hop_core::Core;
+use hop_core::applog::log;
+use hop_core::settings::ExitSetting;
+use hop_core::state::{Event, Notice, Snapshot};
+use paths::Paths;
+use platform::WinPlatform;
 use popover::PopAction;
 use tao::event::{Event as TaoEvent, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -117,7 +123,16 @@ fn main() {
     };
     autorun::sync_path();
     let paths = Paths::resolve();
-    let core = match Core::start(paths) {
+    if !paths.sing_box_exe().is_file() {
+        let msg = format!(
+            "Не удалось запустить Hop:\n\nНе найден файл bin\\sing-box.exe ({}).\nРаспакуйте архив Hop полностью, вместе с папкой bin.",
+            paths.sing_box_exe().display()
+        );
+        log(&msg);
+        show_error_box(&msg);
+        return;
+    }
+    let core = match Core::start(paths.to_core(), Arc::new(WinPlatform)) {
         Ok(c) => Arc::new(c),
         Err(e) => {
             let msg = format!("Не удалось запустить Hop:\n\n{e}");

@@ -10,9 +10,10 @@ use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
 use windows::Win32::Networking::WinInet::*;
 use windows::core::PWSTR;
 
-use crate::pac::PAC_URL;
-use crate::paths::Paths;
-use crate::settings::write_atomic;
+use hop_core::CorePaths;
+use hop_core::applog::log;
+use hop_core::pac::PAC_URL;
+use hop_core::settings::write_atomic;
 
 /// Четыре значения настройки прокси.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +141,7 @@ fn write(c: &Conf) -> Result<()> {
     Ok(())
 }
 
-fn backup_path(paths: &Paths) -> std::path::PathBuf {
+fn backup_path(paths: &CorePaths) -> std::path::PathBuf {
     paths.config().join("sysproxy-backup.json")
 }
 
@@ -148,7 +149,7 @@ pub fn is_applied() -> bool {
     read().map(|c| applied(&c)).unwrap_or(false)
 }
 
-pub fn apply(paths: &Paths) -> Result<()> {
+pub fn apply(paths: &CorePaths) -> Result<()> {
     let cur = read()?;
     let bp = backup_path(paths);
     if !applied(&cur) {
@@ -162,7 +163,7 @@ pub fn apply(paths: &Paths) -> Result<()> {
     })
 }
 
-pub fn restore(paths: &Paths, main_port: u16) -> Result<()> {
+pub fn restore(paths: &CorePaths, main_port: u16) -> Result<()> {
     if !is_applied() {
         return Ok(());
     }
@@ -171,13 +172,13 @@ pub fn restore(paths: &Paths, main_port: u16) -> Result<()> {
         Ok(s) => match serde_json::from_str::<Conf>(&s) {
             Ok(c) => (Some(c), true),
             Err(e) => {
-                crate::applog::log(format!("системный прокси: повреждён backup ({e}), сбрасываю на DIRECT"));
+                log(format!("системный прокси: повреждён backup ({e}), сбрасываю на DIRECT"));
                 (None, false)
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
         Err(e) => {
-            crate::applog::log(format!("системный прокси: не прочитан backup ({e}), сбрасываю на DIRECT"));
+            log(format!("системный прокси: не прочитан backup ({e}), сбрасываю на DIRECT"));
             (None, false)
         }
     };
