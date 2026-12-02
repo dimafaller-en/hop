@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="app/assets/preview.png" alt="Hop" width="520">
+<img src="app/assets/mascot.png" alt="Маскот Hop" width="220">
 
 # Hop
 
@@ -11,6 +11,8 @@
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange)](app/Cargo.toml)
 
 Локальный прокси для Windows, который направляет через ваш сервер только сервисы ИИ (Claude, ChatGPT / Codex, Google Antigravity), выбранные пресеты и указанные вами домены. Остальной трафик идёт напрямую. Приложение работает в системном трее поверх `sing-box` и автоматически переключается между UDP и TCP входами при сбоях.
+
+<img src="app/assets/preview.png" alt="Hop — анимация прыжка" width="520">
 
 </div>
 
@@ -226,6 +228,10 @@ pwsh .\installer\build.ps1
 ## Разработка под другие платформы
 
 Архитектура `sing-box`, порты, правила маршрутизации, формат настроек и логика автопереключения для создания нативных клиентов под macOS, Linux, iOS и Android описаны в [PORTING.md](PORTING.md).
+
+## Стикеры для Telegram
+
+В папке [tg-stickers/](tg-stickers/README.md) лежит набор из 8 стикеров с маскотом Hop (512×512 PNG на прозрачном фоне), готовый к загрузке через `@Stickers`.
 
 ## Сторонние компоненты
 
