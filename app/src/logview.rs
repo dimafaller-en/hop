@@ -7,14 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{
-    COLORREF, FreeLibrary, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    COLORREF, FreeLibrary, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -31,7 +27,6 @@ const ID_OPEN_FILE: i32 = 103;
 const ID_CLOSE: i32 = 104;
 const TIMER_REFRESH: usize = 1;
 const MAX_READ_BYTES: u64 = 64 * 1024;
-const CF_UNICODETEXT_FMT: u32 = 13;
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const EM_SCROLLCARET_MSG: u32 = 0x00B7;
 const EM_SETLIMITTEXT_MSG: u32 = 0x00C5;
@@ -193,34 +188,6 @@ unsafe fn reload_text(hwnd: HWND, force: bool) {
         let end = wtext.len().saturating_sub(1);
         SendMessageW(edit, EM_SETSEL_MSG, Some(WPARAM(end)), Some(LPARAM(end as isize)));
         SendMessageW(edit, EM_SCROLLCARET_MSG, Some(WPARAM(0)), Some(LPARAM(0)));
-    }
-}
-
-unsafe fn copy_to_clipboard(hwnd: HWND, path: &Path) {
-    unsafe {
-        let text = read_tail(path);
-        let wtext = wide(&text);
-        let bytes = wtext.len() * size_of::<u16>();
-        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
-            return;
-        };
-        let ptr = GlobalLock(hmem) as *mut u16;
-        if ptr.is_null() {
-            let _ = GlobalFree(Some(hmem));
-            return;
-        }
-        std::ptr::copy_nonoverlapping(wtext.as_ptr(), ptr, wtext.len());
-        let _ = GlobalUnlock(hmem);
-        if OpenClipboard(Some(hwnd)).is_err() {
-            let _ = GlobalFree(Some(hmem));
-            return;
-        }
-        let ok = EmptyClipboard().is_ok()
-            && SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hmem.0))).is_ok();
-        let _ = CloseClipboard();
-        if !ok {
-            let _ = GlobalFree(Some(hmem));
-        }
     }
 }
 
@@ -408,7 +375,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     && let Some(path) = get_ctx(hwnd).map(|c| c.path.clone())
                 {
                     match id {
-                        ID_COPY => copy_to_clipboard(hwnd, &path),
+                        ID_COPY => {
+                            let _ = crate::clipboard::copy_text(Some(hwnd), &read_tail(&path));
+                        }
                         ID_OPEN_FILE => {
                             let p = wide(&path.as_os_str().to_string_lossy());
                             ShellExecuteW(

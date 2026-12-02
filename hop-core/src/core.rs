@@ -10,6 +10,7 @@ use anyhow::{Result, bail};
 
 use crate::applog::{self, log};
 use crate::checker::{self, Msg};
+use crate::diag;
 use crate::hy2::{self, Hy2Link};
 use crate::pac::{self, PacServer};
 use crate::paths::CorePaths;
@@ -20,6 +21,7 @@ use crate::settings::{
 use crate::singbox_config::{self, Options, PORT_CLASH};
 use crate::state::{Event, ExitKind, Notice, Snapshot, State};
 use crate::trojan::TcpLink;
+use crate::updater;
 
 /// Управление процессом `sing-box` со стороны платформенного слоя.
 pub trait SingBoxController: Send + Sync {
@@ -31,6 +33,12 @@ pub trait SingBoxController: Send + Sync {
 
 /// Платформенные операции, передаваемые в ядро (`Core::start`).
 pub trait Platform: Send + Sync + 'static {
+    fn app_version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn os_version(&self) -> String {
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+    }
     fn physical_default_interface(&self) -> Option<String> { None }
     fn supports_sysproxy(&self) -> bool { false }
     fn sysproxy_is_applied(&self) -> bool { false }
@@ -106,6 +114,7 @@ pub struct Core {
     pac: Mutex<Option<PacServer>>,
     tx: Sender<Msg>,
     checker: Mutex<Option<JoinHandle<()>>>,
+    updater: Mutex<Option<updater::UpdaterHandle>>,
 }
 
 pub(crate) fn parse_stored(servers: &Servers) -> Option<TcpLink> {
@@ -272,12 +281,14 @@ impl Core {
             }
         };
         let _ = shared.supervisor.set(supervisor.clone());
+        let updater_handle = updater::spawn(shared.clone());
         Ok(Core {
             shared,
             supervisor,
             pac: Mutex::new(pac),
             tx,
             checker: Mutex::new(Some(handle)),
+            updater: Mutex::new(Some(updater_handle)),
         })
     }
 
@@ -551,6 +562,18 @@ impl Core {
         let _ = self.tx.send(Msg::CheckNow);
     }
 
+    /// Запросить проверку обновлений прямо сейчас.
+    pub fn check_updates_now(&self) {
+        if let Some(u) = self.updater.lock().unwrap().as_ref() {
+            u.check_now();
+        }
+    }
+
+    /// Сформировать обезличенный диагностический отчёт.
+    pub fn diagnostics_report(&self) -> String {
+        diag::build_report(&self.shared)
+    }
+
     pub fn system_proxy_enabled(&self) -> bool {
         self.shared.settings.lock().unwrap().system_proxy
     }
@@ -589,6 +612,9 @@ impl Core {
 
     /// «Выйти»: сначала остановить проверки и sing-box, затем вернуть системный прокси.
     pub fn shutdown(&self) {
+        if let Some(mut u) = self.updater.lock().unwrap().take() {
+            u.signal_stop();
+        }
         let _ = self.tx.send(Msg::Stop);
         if let Some(h) = self.checker.lock().unwrap().take() {
             let _ = h.join();

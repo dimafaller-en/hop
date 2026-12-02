@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use chrono::{DateTime, Local};
 
 use crate::settings::{CheckTargets, ExitSetting};
+use crate::updater::UpdateInfo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitKind {
@@ -109,6 +110,8 @@ pub struct Snapshot {
     pub checked_at: Option<DateTime<Local>>,
     /// Ошибка конфига sing-box (проверка не прошла и т.п.).
     pub config_error: Option<String>,
+    /// Доступное обновление Hop.
+    pub available_update: Option<UpdateInfo>,
 }
 
 impl Snapshot {
@@ -129,6 +132,7 @@ impl Snapshot {
             own_udp_check: None,
             checked_at: None,
             config_error: None,
+            available_update: None,
         }
     }
 
@@ -213,6 +217,8 @@ pub enum Notice {
     Recovered,
     /// `sing-box check` не пропустил новый конфиг; старый остаётся.
     ConfigRejected(String),
+    /// Доступна новая версия Hop.
+    UpdateAvailable(UpdateInfo),
 }
 
 #[derive(Clone, Debug)]

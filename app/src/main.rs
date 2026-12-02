@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autorun;
+mod clipboard;
 mod dialog;
 mod logview;
 mod netif;
@@ -94,6 +95,27 @@ fn show_notice(n: Notice, snap: Snapshot) {
         Notice::AllBad => toast("Hop: нет связи ни через один сервер".into()),
         Notice::Recovered => toast("Hop: связь восстановлена".into()),
         Notice::ConfigRejected(e) => toast(format!("Hop: конфиг не принят — {e}")),
+        Notice::UpdateAvailable(u) => {
+            toast(format!("Доступна новая версия Hop — {}", u.version));
+        }
+    }
+}
+
+fn open_https_url(url: &str) {
+    if !url.starts_with("https://") {
+        log(format!("отклонён небезопасный URL: {url}"));
+        return;
+    }
+    let wurl = wide(url);
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wurl.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 
@@ -235,6 +257,17 @@ fn main() {
                     let want = !core_loop.system_proxy_enabled();
                     if let Err(e) = core_loop.set_system_proxy(want) {
                         log(format!("системный прокси не изменён: {e}"));
+                    }
+                }
+                PopAction::CopyDiagnostics => {}
+                PopAction::OpenUpdate => {
+                    if let Some(upd) = last_snap
+                        .available_update
+                        .clone()
+                        .or_else(|| core_loop.snapshot().available_update)
+                    {
+                        let safe_url = hop_core::updater::sanitize_release_url(&upd.url);
+                        open_https_url(&safe_url);
                     }
                 }
                 PopAction::Quit => {

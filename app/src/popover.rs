@@ -3,8 +3,8 @@
 //! тонкая нейтральная рамка, без цветных боковых полос и скруглённых плашек.
 
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hop_core::Core;
 use hop_core::settings::ExitSetting;
@@ -31,18 +31,28 @@ pub enum PopAction {
     OpenSettings,
     OpenLog,
     OpenConfig,
+    CopyDiagnostics,
+    OpenUpdate,
     Quit,
 }
 
 static HWND_OPEN: AtomicIsize = AtomicIsize::new(0);
 const WM_REFRESH: u32 = WM_APP + 2;
+const WM_DIAG_READY: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_DIAG_COPIED: usize = 1;
 
 #[derive(Clone)]
 struct Hit {
     rect: RECT,
     action: PopAction,
     enabled: bool,
+}
+
+#[derive(Default)]
+struct DiagSlot {
+    closed: bool,
+    report: Option<String>,
 }
 
 struct Ctx {
@@ -52,6 +62,10 @@ struct Ctx {
     hover: Option<usize>,
     tracking: bool,
     dpi: i32,
+    diag_busy: bool,
+    diag_copied: bool,
+    diag_pending: Arc<Mutex<DiagSlot>>,
+    diag_timer_active: bool,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -160,7 +174,10 @@ fn compute_height(snap: &Snapshot, dpi: i32) -> i32 {
     h += 8 + 1 + 6; // divider
     h += 2 * 30; // sysproxy + autorun
     h += 6 + 1 + 6; // divider
-    h += 2 * 30; // check+settings, log+folder
+    h += 2 * 30 + 30; // check+settings, log+folder, copy diagnostics
+    if snap.available_update.is_some() {
+        h += 6 + 1 + 6 + 30; // divider + update row
+    }
     h += 6 + 1 + 6; // divider
     h += 30 + 10; // quit + bottom padding
     sc(h, dpi)
@@ -286,6 +303,10 @@ unsafe fn run(
             hover: None,
             tracking: false,
             dpi,
+            diag_busy: false,
+            diag_copied: false,
+            diag_pending: Arc::new(Mutex::new(DiagSlot::default())),
+            diag_timer_active: false,
         }));
 
         let Ok(hwnd) = CreateWindowExW(
@@ -627,6 +648,77 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
             y += row_h;
         }
 
+        // Полноширинная строка: «Скопировать диагностику»
+        let diag_h = s(30);
+        let dr = RECT { left: s(6), top: y, right: cw - s(6), bottom: y + diag_h };
+        let didx = c.hits.len();
+        let diag_enabled = !c.diag_busy;
+        c.hits.push(Hit { rect: dr, action: PopAction::CopyDiagnostics, enabled: diag_enabled });
+        if diag_enabled && prev_hover == Some(didx) {
+            fill_rect(hdc, dr, pal.hover);
+        }
+        SelectObject(hdc, f_reg.into());
+        draw_text_rect(
+            hdc,
+            "Скопировать диагностику",
+            RECT { left: pad_x, top: y, right: cw - pad_x - s(96), bottom: y + diag_h },
+            if diag_enabled { pal.text } else { pal.disabled },
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+        if c.diag_busy {
+            SelectObject(hdc, f_small.into());
+            draw_text_rect(
+                hdc,
+                "Сбор…",
+                RECT { left: cw - pad_x - s(96), top: y, right: cw - pad_x, bottom: y + diag_h },
+                pal.muted,
+                DT_RIGHT,
+            );
+        } else if c.diag_copied {
+            SelectObject(hdc, f_small.into());
+            draw_text_rect(
+                hdc,
+                "Скопировано ✓",
+                RECT { left: cw - pad_x - s(96), top: y, right: cw - pad_x, bottom: y + diag_h },
+                pal.green,
+                DT_RIGHT,
+            );
+        }
+        y += diag_h;
+
+        // Опциональный блок обновления
+        if let Some(upd) = &snap.available_update {
+            y += s(6);
+            fill_rect(hdc, RECT { left: pad_x, top: y, right: cw - pad_x, bottom: y + 1 }, pal.divider);
+            y += s(7);
+
+            let upd_h = s(30);
+            let ur = RECT { left: s(6), top: y, right: cw - s(6), bottom: y + upd_h };
+            let uidx = c.hits.len();
+            c.hits.push(Hit { rect: ur, action: PopAction::OpenUpdate, enabled: true });
+            if prev_hover == Some(uidx) {
+                fill_rect(hdc, ur, pal.hover);
+            }
+            draw_dot(hdc, pad_x + s(5), y + upd_h / 2, s(3), pal.green);
+            SelectObject(hdc, f_reg.into());
+            draw_text_rect(
+                hdc,
+                &format!("Доступна версия {}", upd.version),
+                RECT { left: pad_x + s(16), top: y, right: cw - pad_x - s(64), bottom: y + upd_h },
+                pal.text,
+                DT_LEFT | DT_END_ELLIPSIS,
+            );
+            SelectObject(hdc, f_small.into());
+            draw_text_rect(
+                hdc,
+                "GitHub ↗",
+                RECT { left: cw - pad_x - s(64), top: y, right: cw - pad_x, bottom: y + upd_h },
+                pal.muted,
+                DT_RIGHT,
+            );
+            y += upd_h;
+        }
+
         // Разделитель + Выйти
         y += s(6);
         fill_rect(hdc, RECT { left: pad_x, top: y, right: cw - pad_x, bottom: y + 1 }, pal.divider);
@@ -664,6 +756,16 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
         let _ = DeleteDC(hdc);
         let _ = EndPaint(hwnd, &ps);
     }
+}
+
+fn copy_diag_and_log(hwnd: Option<HWND>, text: &str) -> bool {
+    let ok = crate::clipboard::copy_text(hwnd, text);
+    if ok {
+        hop_core::applog::log("диагностический отчёт скопирован в буфер обмена");
+    } else {
+        hop_core::applog::log("не удалось скопировать диагностический отчёт в буфер обмена");
+    }
+    ok
 }
 
 fn hit_at(hits: &[Hit], x: i32, y: i32) -> Option<usize> {
@@ -754,18 +856,91 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     h.enabled.then(|| (h.action, c.dispatch.clone()))
                 });
                 if let Some((action, dispatch)) = picked {
-                    if matches!(
+                    if action == PopAction::CopyDiagnostics {
+                        if let Some(c) = get_ctx(hwnd)
+                            && !c.diag_busy
+                        {
+                            if c.diag_timer_active {
+                                let _ = KillTimer(Some(hwnd), TIMER_DIAG_COPIED);
+                                c.diag_timer_active = false;
+                            }
+                            c.diag_busy = true;
+                            c.diag_copied = false;
+                            let core = c.core.clone();
+                            let pending = c.diag_pending.clone();
+                            let raw_hwnd = hwnd.0 as isize;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                            std::thread::spawn(move || {
+                                let report = core.diagnostics_report();
+                                let fallback_report = if let Ok(mut slot) = pending.lock() {
+                                    let target = HWND(raw_hwnd as *mut _);
+                                    let still_same = HWND_OPEN.load(Ordering::SeqCst) == raw_hwnd;
+                                    if slot.closed || !still_same {
+                                        Some(report)
+                                    } else {
+                                        slot.report = Some(report);
+                                        if PostMessageW(
+                                            Some(target),
+                                            WM_DIAG_READY,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        )
+                                        .is_err()
+                                        {
+                                            slot.report.take()
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    Some(report)
+                                };
+                                if let Some(text) = fallback_report {
+                                    copy_diag_and_log(None, &text);
+                                }
+                            });
+                        }
+                    } else if matches!(
                         action,
                         PopAction::OpenSettings
                             | PopAction::OpenLog
                             | PopAction::OpenConfig
+                            | PopAction::OpenUpdate
                             | PopAction::Quit
                     ) {
                         let _ = DestroyWindow(hwnd);
+                        dispatch(action);
                     } else {
                         let _ = InvalidateRect(Some(hwnd), None, false);
+                        dispatch(action);
                     }
-                    dispatch(action);
+                }
+                LRESULT(0)
+            }
+            WM_DIAG_READY => {
+                if let Some(c) = get_ctx(hwnd) {
+                    let report = c.diag_pending.lock().ok().and_then(|mut s| s.report.take());
+                    let ok = report
+                        .as_deref()
+                        .is_some_and(|text| copy_diag_and_log(Some(hwnd), text));
+                    c.diag_busy = false;
+                    c.diag_copied = ok;
+                    if ok {
+                        let _ = SetTimer(Some(hwnd), TIMER_DIAG_COPIED, 2500, None);
+                        c.diag_timer_active = true;
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wp.0 == TIMER_DIAG_COPIED {
+                    let _ = KillTimer(Some(hwnd), TIMER_DIAG_COPIED);
+                    if let Some(c) = get_ctx(hwnd) {
+                        c.diag_timer_active = false;
+                        c.diag_copied = false;
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
             }
@@ -788,6 +963,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_DESTROY => {
+                if let Some(c) = get_ctx(hwnd) {
+                    if c.diag_timer_active {
+                        let _ = KillTimer(Some(hwnd), TIMER_DIAG_COPIED);
+                        c.diag_timer_active = false;
+                    }
+                    let pending_report = c.diag_pending.lock().ok().and_then(|mut s| {
+                        s.closed = true;
+                        s.report.take()
+                    });
+                    if let Some(report) = pending_report {
+                        copy_diag_and_log(None, &report);
+                    }
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
