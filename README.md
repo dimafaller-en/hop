@@ -1,6 +1,18 @@
+<div align="center">
+
+<img src="app/assets/preview.png" alt="Hop" width="520">
+
 # Hop
 
+[![CI](https://github.com/dimafaller-en/hop/actions/workflows/ci.yml/badge.svg)](https://github.com/dimafaller-en/hop/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dimafaller-en/hop?label=release)](https://github.com/dimafaller-en/hop/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20%2F%20Linux%20CLI-0078D4)](PORTING.md)
+[![sing-box](https://img.shields.io/badge/sing--box-1.14.4-22c55e)](https://github.com/SagerNet/sing-box)
+[![Rust](https://img.shields.io/badge/Rust-edition%202024-orange)](app/Cargo.toml)
+
 Локальный прокси для Windows, который направляет через ваш сервер только сервисы ИИ (Claude, ChatGPT / Codex, Google Antigravity), выбранные пресеты и указанные вами домены. Остальной трафик идёт напрямую. Приложение работает в системном трее поверх `sing-box` и автоматически переключается между UDP и TCP входами при сбоях.
+
+</div>
 
 ## Как устроена цепочка
 

@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Run unit and integration tests
+        shell: pwsh
+        env:
+          HOP_HOME: ${{ github.workspace }}
+        run: |
+          Push-Location app
+          try {
+            cargo test --locked
+          } finally {
+            Pop-Location
+          }
