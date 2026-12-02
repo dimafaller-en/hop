@@ -9,7 +9,8 @@ on:
       - main
 
 jobs:
-  test:
+  windows-test:
+    name: Windows (Rust tests)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -34,3 +35,15 @@ jobs:
           } finally {
             Pop-Location
           }
+
+  unix-scripts:
+    name: Unix scripts (bash syntax)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check bash syntax
+        run: |
+          bash -n scripts/hop-unix.sh
+          bash -n scripts/setup-vps.sh
