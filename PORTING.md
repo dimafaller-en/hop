@@ -14,6 +14,19 @@
 
 Если вы пишете на Rust (например, под macOS или Linux), модули парсинга, `settings.rs`, `singbox_config.rs` и `checker.rs` можно переиспользовать напрямую, вынеся Windows-вызовы за `#[cfg(windows)]`.
 
+### Карта файлов (куда смотреть при разработке)
+
+| Подсистема | Файл в репозитории |
+| --- | --- |
+| Парсинг `hysteria2://`, `vless://`, `trojan://` | `app/src/hy2.rs`, `app/src/vless.rs`, `app/src/trojan.rs` |
+| Генерация `sing-box.json` и списки доменов | `app/src/singbox_config.rs` |
+| Интеграционная проверка конфига через `sing-box check` | `app/tests/singbox_check.rs` |
+| Настройки, пресеты и валидация портов | `app/src/settings.rs` |
+| Проверка выходов и Clash API (`PUT /proxies/{group}`) | `app/src/checker.rs` |
+| Логика PAC-файла (`proxy.pac`) | `app/src/pac.rs` |
+| Консольный эталон для macOS / Linux | `scripts/hop-unix.sh` |
+| Windows UI (не переносить на другие ОС) | `app/src/main.rs`, `view.rs`, `dialog.rs`, `popover.rs`, `logview.rs` |
+
 ## 2. Поддерживаемые форматы серверных ссылок
 
 Приложение принимает две независимые ссылки:
@@ -24,9 +37,13 @@
    - `vless://`: `security=reality` (`pbk`, `sid`, `sni`, `fp`, `flow=xtls-rprx-vision`) и `security=tls`; транспорты `tcp`, `ws` (`path`, `host`), `grpc` (`serviceName`).
    - `trojan://`: `security=tls`; транспорты `tcp`, `ws`, `grpc`.
 
+> **Важно про цепочку RU → West:** клиентское приложение **всегда подключается только к одному входному серверу** по выданной ссылке. Пересылка трафика с российского ретранслятора на западный выходной VPS полностью настроена на стороне сервера (`scripts/setup-vps.sh`) — реализовывать multi-hop цепочку в клиенте не нужно.
+
 ## 3. Архитектура локального прокси (`sing-box`)
 
 Hop управляет одним процессом `sing-box` (в проекте используется `1.14.4`) и перед запуском проверяет сгенерированный конфиг командой `sing-box check -c <config>`.
+
+> **Важно для генерации конфига:** в `sing-box 1.14+` изменился формат полей `dns`, `sniff` (через `route.rules` action `sniff`, а не в `inbounds`) и `route.default_domain_resolver`. Не используйте устаревший синтаксис `sing-box 1.8/1.10` — берите точную структуру JSON из `app/src/singbox_config.rs` и проверяйте результат через `sing-box check` (пример в `app/tests/singbox_check.rs`).
 
 ### Порты по умолчанию
 
@@ -113,6 +130,23 @@ Hop управляет одним процессом `sing-box` (в проект
     "anthropic": true,
     "openai": true,
     "antigravity": true
+  }
+}
+```
+
+## 7. Формат `config/servers.json`
+
+Ссылки на серверы хранятся отдельно от `settings.json` (оба поля опциональны; если удалены оба — `sing-box` останавливается):
+
+```json
+{
+  "own": {
+    "link": "vless://...",
+    "name": "MyVPS-TCP"
+  },
+  "own_udp": {
+    "link": "hysteria2://...",
+    "name": "MyVPS-UDP"
   }
 }
 ```
