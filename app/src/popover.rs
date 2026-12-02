@@ -754,19 +754,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     h.enabled.then(|| (h.action, c.dispatch.clone()))
                 });
                 if let Some((action, dispatch)) = picked {
-                    let close_after = matches!(
+                    if matches!(
                         action,
                         PopAction::OpenSettings
                             | PopAction::OpenLog
                             | PopAction::OpenConfig
                             | PopAction::Quit
-                    );
-                    dispatch(action);
-                    if close_after {
+                    ) {
                         let _ = DestroyWindow(hwnd);
                     } else {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                    dispatch(action);
                 }
                 LRESULT(0)
             }

@@ -1,14 +1,20 @@
 //! Окно «Настройки Hop»: серверы (UDP Hysteria2 / TCP VLESS или Trojan),
 //! пресеты доменов, свои домены, цели проверки и порты.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hop::Core;
 use hop::core::UserConfig;
 use hop::settings::{CheckTargets, DomainPresets, parse_custom_domains};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
+use windows::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, DEFAULT_GUI_FONT, GetMonitorInfoW, GetStockObject, HBRUSH,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VK_ESCAPE, VK_RETURN,
@@ -16,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-static OPEN: AtomicBool = AtomicBool::new(false);
+const OPENING: isize = -1;
 static HWND_OPEN: AtomicIsize = AtomicIsize::new(0);
 
 const ID_SAVE: i32 = 1;
@@ -36,6 +42,7 @@ const ID_CHK_ANTHROPIC: i32 = 113;
 const ID_CHK_OPENAI: i32 = 114;
 const ID_CHK_AG: i32 = 115;
 const WM_RESULT: u32 = WM_APP + 1;
+const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 
 const BM_GETCHECK_MSG: u32 = 0x00F0;
 const BM_SETCHECK_MSG: u32 = 0x00F1;
@@ -66,22 +73,54 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+struct OpenGuard(isize);
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        let _ = HWND_OPEN.compare_exchange(self.0, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+fn report_open_error(error: impl std::fmt::Display) {
+    let message = format!("Не удалось открыть настройки Hop. {error}");
+    hop::applog::log(&message);
+    let text = wide(&message);
+    unsafe {
+        MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Настройки Hop"), MB_OK | MB_ICONERROR);
+    }
+}
+
 /// Открыть окно настроек (если уже открыто — вынести на передний план).
 pub fn open(core: Arc<Core>) {
-    if OPEN.swap(true, Ordering::SeqCst) {
-        let h = HWND_OPEN.load(Ordering::SeqCst);
-        if h != 0 {
-            unsafe {
-                let _ = SetForegroundWindow(HWND(h as *mut _));
+    hop::applog::log("Запрошено открытие настроек Hop");
+    loop {
+        match HWND_OPEN.compare_exchange(0, OPENING, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(OPENING) => return,
+            Err(raw) => {
+                let hwnd = HWND(raw as *mut _);
+                match unsafe { PostMessageW(Some(hwnd), WM_SHOW_SETTINGS, WPARAM(0), LPARAM(0)) } {
+                    Ok(()) => return,
+                    Err(e) if e.code() == ERROR_INVALID_WINDOW_HANDLE.to_hresult() => {
+                        let _ =
+                            HWND_OPEN.compare_exchange(raw, 0, Ordering::SeqCst, Ordering::SeqCst);
+                    }
+                    Err(e) => return report_open_error(e),
+                }
             }
         }
-        return;
     }
-    std::thread::spawn(move || {
-        unsafe { run(core) };
-        HWND_OPEN.store(0, Ordering::SeqCst);
-        OPEN.store(false, Ordering::SeqCst);
-    });
+    let mut guard = OpenGuard(OPENING);
+    if let Err(e) = std::thread::Builder::new()
+        .name("hop-settings".into())
+        .spawn(move || {
+            if let Err(e) = unsafe { run(core, &mut guard) } {
+                report_open_error(e);
+            }
+        })
+    {
+        report_open_error(e);
+    }
 }
 
 unsafe fn child(
@@ -183,9 +222,43 @@ unsafe fn set_controls_enabled(c: &Ctx, on: bool) {
     }
 }
 
-unsafe fn run(core: Arc<Core>) {
+unsafe fn show_settings(hwnd: HWND) -> windows::core::Result<()> {
     unsafe {
-        let inst = GetModuleHandleW(None).unwrap_or_default();
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect)?;
+        let mut cursor = POINT::default();
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetCursorPos(&mut cursor).is_ok()
+            && GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut monitor)
+                .as_bool()
+        {
+            monitor.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            }
+        };
+        let x = work.left + ((work.right - work.left) - (rect.right - rect.left)).max(0) / 2;
+        let y = work.top + ((work.bottom - work.top) - (rect.bottom - rect.top)).max(0) / 3;
+        SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW)?;
+        let _ = SetForegroundWindow(hwnd);
+        hop::applog::log("Окно настроек Hop показано");
+        Ok(())
+    }
+}
+
+unsafe fn run(core: Arc<Core>, guard: &mut OpenGuard) -> windows::core::Result<()> {
+    unsafe {
+        let inst = GetModuleHandleW(None)?;
         let class = w!("HopSettingsWindow");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -196,7 +269,12 @@ unsafe fn run(core: Arc<Core>) {
             lpszClassName: class,
             ..Default::default()
         };
-        RegisterClassExW(&wc);
+        if RegisterClassExW(&wc) == 0 {
+            let error = GetLastError();
+            if error != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(windows::core::Error::from_hresult(error.to_hresult()));
+            }
+        }
 
         let style = WS_CAPTION | WS_SYSMENU;
         let ex = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
@@ -206,12 +284,10 @@ unsafe fn run(core: Arc<Core>) {
             right: 520,
             bottom: 478,
         };
-        let _ = AdjustWindowRectEx(&mut r, style, false, ex);
+        AdjustWindowRectEx(&mut r, style, false, ex)?;
         let (ww, wh) = (r.right - r.left, r.bottom - r.top);
-        let x = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - wh) / 3;
 
-        let ctx = Box::into_raw(Box::new(Ctx {
+        let mut ctx = Box::new(Ctx {
             core,
             own: HWND::default(),
             clear_own: HWND::default(),
@@ -231,42 +307,51 @@ unsafe fn run(core: Arc<Core>) {
             cancel: HWND::default(),
             saving: false,
             pending_result: Arc::new(Mutex::new(None)),
-        }));
+        });
         let title = wide("Настройки Hop");
-        let Ok(hwnd) = CreateWindowExW(
+        let hwnd = CreateWindowExW(
             ex,
             class,
             PCWSTR(title.as_ptr()),
             style,
-            x,
-            y,
+            0,
+            0,
             ww,
             wh,
             None,
             None,
             Some(inst.into()),
-            Some(ctx as *const _),
-        ) else {
-            drop(Box::from_raw(ctx));
-            return;
-        };
-        HWND_OPEN.store(hwnd.0 as isize, Ordering::SeqCst);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some((*ctx).udp));
+            Some(std::ptr::from_mut(ctx.as_mut()).cast()),
+        )?;
+        guard.0 = hwnd.0 as isize;
+        HWND_OPEN.store(guard.0, Ordering::SeqCst);
+        if let Err(e) = show_settings(hwnd) {
+            let _ = DestroyWindow(hwnd);
+            return Err(e);
+        }
+        let _ = SetFocus(Some(ctx.udp));
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                0 => break,
+                -1 => {
+                    let error = windows::core::Error::from_thread();
+                    let _ = DestroyWindow(hwnd);
+                    return Err(error);
+                }
+                _ => {}
+            }
             if msg.message == WM_KEYDOWN {
                 let vk = msg.wParam.0 as u16;
                 if vk == VK_RETURN.0 {
                     let focus = GetFocus();
-                    if focus != (*ctx).domains {
-                        let id = if focus == (*ctx).cancel {
+                    if focus != ctx.domains {
+                        let id = if focus == ctx.cancel {
                             ID_CANCEL
-                        } else if focus == (*ctx).clear_own {
+                        } else if focus == ctx.clear_own {
                             ID_CLEAR_OWN
-                        } else if focus == (*ctx).clear_udp {
+                        } else if focus == ctx.clear_udp {
                             ID_CLEAR_UDP
                         } else {
                             ID_SAVE
@@ -285,7 +370,7 @@ unsafe fn run(core: Arc<Core>) {
                 DispatchMessageW(&msg);
             }
         }
-        drop(Box::from_raw(ctx));
+        Ok(())
     }
 }
 
@@ -641,6 +726,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            WM_SHOW_SETTINGS => {
+                if let Err(e) = show_settings(hwnd) {
+                    report_open_error(e);
+                }
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 if ctx(hwnd).is_some_and(|c| c.saving) {
                     return LRESULT(0);
@@ -649,6 +740,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = HWND_OPEN.compare_exchange(
+                    hwnd.0 as isize, 0, Ordering::SeqCst, Ordering::SeqCst,
+                );
                 PostQuitMessage(0);
                 LRESULT(0)
             }
