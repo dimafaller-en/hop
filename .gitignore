@@ -1,0 +1,7 @@
+/config/
+/logs/
+/dist/
+/Hop.exe
+/app/target/
+*.bak*
+*.zip
