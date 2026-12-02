@@ -13,7 +13,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, DEFAULT_GUI_FONT, GetMonitorInfoW, GetStockObject, HBRUSH,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -222,34 +223,53 @@ unsafe fn set_controls_enabled(c: &Ctx, on: bool) {
     }
 }
 
-unsafe fn show_settings(hwnd: HWND) -> windows::core::Result<()> {
+unsafe fn show_settings(hwnd: HWND, reposition: bool) -> windows::core::Result<()> {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect)?;
-        let mut cursor = POINT::default();
-        let mut monitor = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+        let title_bar = RECT {
+            left: rect.left + 32,
+            top: rect.top,
+            right: (rect.right - 32).max(rect.left + 33),
+            bottom: rect.top + 32,
         };
-        let work = if GetCursorPos(&mut cursor).is_ok()
-            && GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut monitor)
-                .as_bool()
-        {
-            monitor.rcWork
+        let off_screen = MonitorFromRect(&title_bar, MONITOR_DEFAULTTONULL).is_invalid();
+        if reposition || off_screen {
+            let mut cursor = POINT::default();
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if GetCursorPos(&mut cursor).is_ok()
+                && GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut monitor)
+                    .as_bool()
+            {
+                monitor.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: GetSystemMetrics(SM_CXSCREEN),
+                    bottom: GetSystemMetrics(SM_CYSCREEN),
+                }
+            };
+            let x = work.left + ((work.right - work.left) - (rect.right - rect.left)).max(0) / 2;
+            let y = work.top + ((work.bottom - work.top) - (rect.bottom - rect.top)).max(0) / 3;
+            SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW)?;
         } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: GetSystemMetrics(SM_CXSCREEN),
-                bottom: GetSystemMetrics(SM_CYSCREEN),
-            }
-        };
-        let x = work.left + ((work.right - work.left) - (rect.right - rect.left)).max(0) / 2;
-        let y = work.top + ((work.bottom - work.top) - (rect.bottom - rect.top)).max(0) / 3;
-        SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW)?;
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )?;
+        }
         let _ = SetForegroundWindow(hwnd);
         hop::applog::log("Окно настроек Hop показано");
         Ok(())
@@ -325,7 +345,7 @@ unsafe fn run(core: Arc<Core>, guard: &mut OpenGuard) -> windows::core::Result<(
         )?;
         guard.0 = hwnd.0 as isize;
         HWND_OPEN.store(guard.0, Ordering::SeqCst);
-        if let Err(e) = show_settings(hwnd) {
+        if let Err(e) = show_settings(hwnd, true) {
             let _ = DestroyWindow(hwnd);
             return Err(e);
         }
@@ -727,7 +747,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_SHOW_SETTINGS => {
-                if let Err(e) = show_settings(hwnd) {
+                if let Err(e) = show_settings(hwnd, false) {
                     report_open_error(e);
                 }
                 LRESULT(0)

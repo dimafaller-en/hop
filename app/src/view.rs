@@ -62,36 +62,6 @@ pub fn current_check(snap: &Snapshot) -> Option<ExitCheck> {
     snap.current.and_then(|c| snap.check_of(c))
 }
 
-/// Заголовок статуса в меню трея.
-pub fn now_text(snap: &Snapshot) -> String {
-    if !snap.has_any() {
-        return "Сервер не добавлен".to_string();
-    }
-    let down = snap.error().is_some() || current_check(snap).is_some_and(|c| !c.good());
-    let dot = match snap.level() {
-        Level::Green => "●",
-        Level::Yellow => "●",
-        Level::Red => "●",
-        Level::Gray => "○",
-    };
-    let time = snap
-        .checked_at
-        .map(|t| format!(" · {}", t.format("%H:%M")))
-        .unwrap_or_default();
-    match snap.current {
-        Some(k) if !down => format!("{dot} {}{time}", exit_label(snap, k)),
-        _ => format!("{dot} Нет связи{time}"),
-    }
-}
-
-/// Строка конкретного сервиса в контекстном меню трея.
-pub fn service_line(name: &str, enabled: bool, p: Option<ProbeResult>) -> String {
-    if !enabled {
-        return format!("{name}: выкл");
-    }
-    format!("{name}  {}  {}", mark(p), probe_status(p))
-}
-
 /// Строка ошибки (или подсказки, если сервер не добавлен).
 pub fn sub_line(snap: &Snapshot) -> Option<String> {
     if let Some(e) = snap.error() {
@@ -166,7 +136,6 @@ mod tests {
     fn empty_state_texts() {
         let s = Snapshot::new(ExitSetting::Auto, CheckTargets::default(), None, None);
         assert_eq!(s.level(), Level::Gray);
-        assert_eq!(now_text(&s), "Сервер не добавлен");
         assert!(sub_line(&s).unwrap().contains("Настройки"));
         assert!(tooltip(&s).contains("сервер не добавлен"));
     }
