@@ -191,6 +191,10 @@ cd ..
 
 В репозитории также настроен GitHub Actions workflow `.github/workflows/release.yml`: при пуше тега `v*` (например, `git tag v2.0.0 && git push origin v2.0.0`) он автоматически прогоняет тесты, собирает `Hop.exe`, скачивает официальный `sing-box` с проверкой SHA-256 и публикует `Hop-Windows-x64.zip` с `SHA256SUMS.txt` в GitHub Releases.
 
+## Разработка под другие платформы
+
+Архитектура `sing-box`, порты, правила маршрутизации, формат настроек и логика автопереключения для создания нативных клиентов под macOS, Linux, iOS и Android описаны в [PORTING.md](PORTING.md).
+
 ## Сторонние компоненты
 
 В папку `bin/` входит официальная сборка `sing-box` (лицензия GPL-3.0, см. `bin/LICENSE`).
