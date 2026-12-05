@@ -165,6 +165,94 @@ const ANTIGRAVITY_GOOGLE_DOMAINS: &[&str] = &[
 ];
 pub const SELECTORS: &[&str] = &["claude", "codex", "antigravity", "custom"];
 
+// Выделенные узлы для SMTP, IMAP, POP, FCM, NTP, STUN и DoT могут использовать порты,
+// которые SNI-пересыльщик не принимает. В явном прокси для них действует общий маршрут Google.
+// https://support.google.com/a/answer/176600
+// https://support.google.com/a/answer/16004259
+// https://firebase.google.com/docs/cloud-messaging/network-configuration
+// https://developers.google.com/time/faq
+const GOOGLE_DNS_BYPASS_HOSTS: &[&str] = &[
+    "alt1-mtalk.google.com",
+    "alt2-mtalk.google.com",
+    "alt3-mtalk.google.com",
+    "alt4-mtalk.google.com",
+    "alt5-mtalk.google.com",
+    "alt6-mtalk.google.com",
+    "alt7-mtalk.google.com",
+    "alt8-mtalk.google.com",
+    "aspmx2.googlemail.com",
+    "aspmx3.googlemail.com",
+    "aspmx4.googlemail.com",
+    "aspmx5.googlemail.com",
+    "dns.google",
+    "imap.gmail.com",
+    "imap.googlemail.com",
+    "mtalk-dev.google.com",
+    "mtalk-staging.google.com",
+    "mtalk.google.com",
+    "mtalk4.google.com",
+    "pop.gmail.com",
+    "pop.googlemail.com",
+    "smtp-relay.gmail.com",
+    "smtp-relay.googlemail.com",
+    "smtp.gmail.com",
+    "smtp.google.com",
+    "smtp.googlemail.com",
+    "stun.l.google.com",
+    "stun1.l.google.com",
+    "stun2.l.google.com",
+    "stun3.l.google.com",
+    "stun4.l.google.com",
+    "time.google.com",
+    "time1.google.com",
+    "time2.google.com",
+    "time3.google.com",
+    "time4.google.com",
+];
+// Покрывает основной и резервные MX, включая alt1.aspmx.l.google.com.
+const GOOGLE_DNS_BYPASS_SUFFIXES: &[&str] = &["aspmx.l.google.com", "gmail-smtp-in.l.google.com"];
+
+pub(crate) fn google_dns_bypass(host: &str) -> bool {
+    GOOGLE_DNS_BYPASS_HOSTS.contains(&host)
+        || GOOGLE_DNS_BYPASS_SUFFIXES
+            .iter()
+            .any(|&suffix| host == suffix || host.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.')))
+}
+
+pub(crate) struct GoogleDomains {
+    pub(crate) exact: BTreeSet<&'static str>,
+    pub(crate) suffixes: BTreeSet<&'static str>,
+}
+
+impl GoogleDomains {
+    pub(crate) fn matches(&self, host: &str) -> bool {
+        self.exact.contains(host)
+            || std::iter::successors(Some(host), |&name| {
+                name.split_once('.').map(|(_, rest)| rest)
+            })
+                .any(|name| self.suffixes.contains(name))
+    }
+}
+
+pub(crate) fn google_domains() -> &'static GoogleDomains {
+    static DOMAINS: LazyLock<GoogleDomains> = LazyLock::new(|| {
+        let mut exact: BTreeSet<_> = ANTIGRAVITY_GOOGLE_DOMAINS.iter().copied().collect();
+        let mut suffixes: BTreeSet<_> = ANTIGRAVITY_GOOGLE_SUFFIXES.iter().copied().collect();
+        for line in include_str!("google_domains.txt").lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(host) = line.strip_prefix("full:") {
+                exact.insert(host);
+            } else {
+                suffixes.insert(line);
+            }
+        }
+        GoogleDomains { exact, suffixes }
+    });
+    &DOMAINS
+}
+
 pub struct Options<'a> {
     pub own: Option<&'a TcpLink>,
     /// UDP-сервер: Hysteria2.
@@ -182,6 +270,8 @@ pub struct Options<'a> {
     pub antigravity_port: u16,
     /// Дополнительные пользовательские домены (суффиксы).
     pub custom_domains: &'a [String],
+    /// Направлять все известные домены Google через селектор Antigravity.
+    pub proxy_all_google: bool,
     /// Блокировка рекламы: путь к списку (.srs) и исключения. None — выключена.
     pub ads: Option<(&'a str, &'a [String])>,
     /// Включать локальный DNS-сервер (127.0.0.2:53) и DoH-резолвер.
@@ -242,6 +332,14 @@ fn antigravity_google_domains() -> Vec<String> {
 // HTTP CONNECT может передать полное DNS-имя с точкой в конце.
 fn include_absolute_dns_names(names: impl Iterator<Item = String>) -> Vec<String> {
     names.flat_map(|name| [format!("{name}."), name]).collect()
+}
+
+fn google_ad_filters(google: Value, allow: &[String]) -> Vec<Value> {
+    let mut filters = vec![google, json!({ "rule_set": "ads" })];
+    if !allow.is_empty() {
+        filters.push(json!({ "domain_suffix": allow, "invert": true }));
+    }
+    filters
 }
 
 pub fn build(o: &Options) -> Value {
@@ -325,18 +423,38 @@ pub fn build(o: &Options) -> Value {
         }));
     }
 
-    rules.push(json!({
-        "domain_suffix": include_absolute_dns_names(
-            ANTIGRAVITY_DIRECT_GOOGLEAPIS.iter().copied().map(str::to_owned),
-        ),
-        "outbound": "direct",
-    }));
-    rules.push(json!({
-        "inbound": "antigravity-client",
-        "domain": antigravity_google_domains(),
-        "domain_suffix": antigravity_google_suffixes(),
-        "outbound": "antigravity",
-    }));
+    if o.proxy_all_google {
+        let google = google_domains();
+        let domains = include_absolute_dns_names(google.exact.iter().copied().map(str::to_owned));
+        let suffixes = include_absolute_dns_names(google.suffixes.iter().copied().map(str::to_owned));
+        if let Some((_, allow)) = o.ads {
+            // HTTP CONNECT и SOCKS могут передать имя без запроса к DNS Hop.
+            rules.push(json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": google_ad_filters(json!({ "domain": domains, "domain_suffix": suffixes }), allow),
+                "action": "reject",
+            }));
+        }
+        rules.push(json!({
+            "domain": domains,
+            "domain_suffix": suffixes,
+            "outbound": "antigravity",
+        }));
+    } else {
+        rules.push(json!({
+            "domain_suffix": include_absolute_dns_names(
+                ANTIGRAVITY_DIRECT_GOOGLEAPIS.iter().copied().map(str::to_owned),
+            ),
+            "outbound": "direct",
+        }));
+        rules.push(json!({
+            "inbound": "antigravity-client",
+            "domain": antigravity_google_domains(),
+            "domain_suffix": antigravity_google_suffixes(),
+            "outbound": "antigravity",
+        }));
+    }
     rules.push(json!({ "inbound": "antigravity-client", "outbound": "direct" }));
     rules.push(json!({ "domain_suffix": ANTHROPIC, "outbound": "claude" }));
     rules.push(json!({ "domain_suffix": OPENAI, "outbound": "codex" }));
@@ -350,7 +468,13 @@ pub fn build(o: &Options) -> Value {
         rules.push(json!({ "domain_suffix": o.custom_domains, "outbound": "custom" }));
     }
 
-    let (dns_val, resolver_tag, rule_sets) = if o.dns_in {
+    let rule_sets: Vec<Value> = o
+        .ads
+        .filter(|_| o.dns_in || o.proxy_all_google)
+        .map(|(path, _)| json!({ "type": "local", "tag": "ads", "format": "binary", "path": path }))
+        .into_iter()
+        .collect();
+    let (dns_val, resolver_tag) = if o.dns_in {
         let ts_hosts: Vec<&str> = o
             .own
             .map(|l| l.host())
@@ -359,24 +483,7 @@ pub fn build(o: &Options) -> Value {
             .chain(o.proxy.map(|p| p.host.as_str()))
             .filter(|h| h.ends_with(".ts.net"))
             .collect();
-        let rule_sets: Vec<Value> = o
-            .ads
-            .map(|(path, _)| json!({ "type": "local", "tag": "ads", "format": "binary", "path": path }))
-            .into_iter()
-            .collect();
-        (
-            dns(
-                o.ads.map(|(_, allow)| allow),
-                o.custom_domains,
-                o.dns_redirect,
-                &exact_hosts,
-                o.dns_server,
-                o.dns_bootstrap,
-                &ts_hosts,
-            ),
-            "doh",
-            rule_sets,
-        )
+        (dns(o, &exact_hosts, &ts_hosts), "doh")
     } else {
         (
             json!({
@@ -386,7 +493,6 @@ pub fn build(o: &Options) -> Value {
                 "final": "local"
             }),
             "local",
-            Vec::new(),
         )
     };
 
@@ -411,46 +517,79 @@ pub fn build(o: &Options) -> Value {
     })
 }
 
-/// DNS: ИИ-домены -> LOCAL_IP (только A; на AAAA, HTTPS и прочее — пустой ответ, чтобы программа
-/// пошла на IPv4 и не получила ECH), остальное — DoH. Системный резолвер («local») при `dns_in`
-/// не используется: если DNS системы указывает на Hop, получилась бы петля.
-fn dns(
-    ads: Option<&[String]>,
-    custom_domains: &[String],
-    dns_redirect: bool,
-    exact_hosts: &[String],
-    dns_server: Option<&str>,
-    dns_bootstrap: Option<&str>,
-    ts_hosts: &[&str],
-) -> Value {
+fn append_dns_redirect(
+    rules: &mut Vec<Value>,
+    domains: &impl serde::Serialize,
+    suffixes: &impl serde::Serialize,
+    suppressed_types: &[&str],
+) {
+    rules.push(json!({
+        "domain": domains,
+        "domain_suffix": suffixes,
+        "query_type": "A",
+        "action": "predefined",
+        "answer": [format!("*. 30 IN A {LOCAL_IP}")]
+    }));
+    let mut no_data = json!({
+        "domain": domains,
+        "domain_suffix": suffixes,
+        "action": "predefined"
+    });
+    if !suppressed_types.is_empty() {
+        no_data["query_type"] = json!(suppressed_types);
+    }
+    rules.push(no_data);
+}
+
+/// Системный резолвер при `dns_in` не используется: если DNS системы указывает на Hop,
+/// получилась бы петля. Подмена ведёт на IPv4 и скрывает записи HTTPS/SVCB с ECH.
+fn dns(o: &Options, exact_hosts: &[String], ts_hosts: &[&str]) -> Value {
+    let ads = o.ads.map(|(_, allow)| allow);
     let mut rules = Vec::new();
     if !ts_hosts.is_empty() {
         rules.push(json!({ "domain": ts_hosts, "server": "ts-dns" }));
     }
-    if dns_redirect {
+    if o.dns_redirect {
+        if o.proxy_all_google {
+            let google = google_domains();
+            if let Some(allow) = ads {
+                // Исключение антирекламы пропускает Google к подмене DNS и маршруту Hop.
+                rules.push(json!({
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": google_ad_filters(
+                        json!({ "domain": google.exact, "domain_suffix": google.suffixes }),
+                        allow,
+                    ),
+                    "action": "predefined",
+                    "rcode": "NXDOMAIN",
+                }));
+            }
+            rules.push(json!({
+                "domain": GOOGLE_DNS_BYPASS_HOSTS,
+                "domain_suffix": GOOGLE_DNS_BYPASS_SUFFIXES,
+                "server": "doh",
+            }));
+            append_dns_redirect(
+                &mut rules,
+                &google.exact,
+                &google.suffixes,
+                &["AAAA", "HTTPS", "SVCB"],
+            );
+        }
+        // При включённом флажке это правило обрабатывает остальные типы записей этих API.
         rules.push(json!({
             "domain_suffix": ANTIGRAVITY_DIRECT_GOOGLEAPIS,
             "server": "doh",
         }));
-        let ai: Vec<&str> = ANTHROPIC
+        let suffixes: Vec<&str> = ANTHROPIC
             .iter()
             .chain(OPENAI)
             .chain(ANTIGRAVITY_SUFFIXES)
             .copied()
-            .chain(custom_domains.iter().map(String::as_str))
+            .chain(o.custom_domains.iter().map(String::as_str))
             .collect();
-        rules.push(json!({
-            "domain": exact_hosts,
-            "domain_suffix": ai,
-            "query_type": "A",
-            "action": "predefined",
-            "answer": [format!("*. 30 IN A {LOCAL_IP}")]
-        }));
-        rules.push(json!({
-            "domain": exact_hosts,
-            "domain_suffix": ai,
-            "action": "predefined"
-        }));
+        append_dns_redirect(&mut rules, &exact_hosts, &suffixes, &[]);
     }
     if let Some(allow) = ads {
         if !allow.is_empty() {
@@ -458,11 +597,11 @@ fn dns(
         }
         rules.push(json!({ "rule_set": "ads", "action": "predefined", "rcode": "NXDOMAIN" }));
     }
-    let server = dns_server
+    let server = o.dns_server
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DOH_SERVER);
-    let boot = dns_bootstrap
+    let boot = o.dns_bootstrap
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DOH_BOOT);
@@ -579,6 +718,7 @@ mod tests {
             main_port: DEFAULT_MAIN_PORT,
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             custom_domains: &[],
+            proxy_all_google: false,
             ads: None,
             dns_in: false,
             dns_redirect: false,
@@ -745,6 +885,124 @@ mod tests {
         for host in ["notgstatic.com", "www.blogger.com", "api.openai.com", "localhost"] {
             assert!(!matches_google(host), "{host}");
         }
+    }
+
+    #[test]
+    fn all_google_domains_use_the_same_route_on_main_and_antigravity_inputs() {
+        let c = build(&Options {
+            proxy_all_google: true,
+            ..base_opts()
+        });
+        let rules = c["route"]["rules"].as_array().unwrap();
+        let google_rule = &rules[1];
+        assert!(google_rule.get("inbound").is_none());
+        assert_eq!(google_rule["outbound"], "antigravity");
+        assert_eq!(rules[2]["inbound"], "antigravity-client");
+        assert_eq!(rules[2]["outbound"], "direct");
+        assert_eq!(c["route"]["final"], "direct");
+
+        let google = google_domains();
+        for host in [
+            "maps.googleapis.com",
+            "www.google.co.uk",
+            "fonts.gstatic.com",
+            "www.youtube.com.br",
+            "r1.googlevideo.com",
+            "ryan.example.us-central1.run.app",
+            "safebrowsing.google.com",
+            "antigravity-ide-auto-updater-974169037036.us-central1.run.app",
+            "ohttp-relay-safebrowsing-chrome.google.fastly-edge.com",
+        ] {
+            assert!(google.matches(host), "{host}");
+        }
+        for host in [
+            "notgoogle.com",
+            "google.com.example.org",
+            "youtube.com.br.example.org",
+            "other.google.fastly-edge.com",
+            "example.dev",
+            "chatgpt.com",
+        ] {
+            assert!(!google.matches(host), "{host}");
+        }
+        let suffixes = google_rule["domain_suffix"].as_array().unwrap();
+        let domains = google_rule["domain"].as_array().unwrap();
+        assert!(suffixes.contains(&json!("googleapis.com.")));
+        assert!(suffixes.contains(&json!("google.co.uk.")));
+        assert!(domains.contains(&json!("ohttp-relay-safebrowsing-chrome.google.fastly-edge.com.")));
+    }
+
+    #[test]
+    fn all_google_dns_redirect_preserves_ad_block_and_its_exceptions() {
+        let c = build(&Options {
+            proxy_all_google: true,
+            dns_in: true,
+            dns_redirect: true,
+            ads: Some(("ads.srs", &["doubleclick.net".into()])),
+            ..base_opts()
+        });
+        let rules = c["dns"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["mode"], "and");
+        assert_eq!(rules[0]["rules"][1]["rule_set"], "ads");
+        assert_eq!(
+            rules[0]["rules"][2],
+            json!({ "domain_suffix": ["doubleclick.net"], "invert": true }),
+        );
+        assert_eq!(rules[0]["rcode"], "NXDOMAIN");
+        assert_eq!(rules[2]["query_type"], "A");
+        assert_eq!(rules[2]["answer"], json!(["*. 30 IN A 127.0.0.2"]));
+        assert_eq!(rules[3]["action"], "predefined");
+        assert_eq!(rules[3]["query_type"], json!(["AAAA", "HTTPS", "SVCB"]));
+        assert!(rules[3].get("answer").is_none());
+        for domain in ["googleapis.com", "doubleclick.net", "googlevideo.com"] {
+            for rule in [&rules[0]["rules"][0], &rules[2], &rules[3]] {
+                assert!(rule["domain_suffix"].as_array().unwrap().contains(&json!(domain)));
+            }
+        }
+        assert_eq!(rules[4]["server"], "doh");
+        assert!(rules[4]["domain_suffix"].as_array().unwrap().contains(&json!("drive.googleapis.com")));
+        assert_eq!(rules[7]["server"], "doh");
+        assert_eq!(rules[8]["rule_set"], "ads");
+
+        let routes = c["route"]["rules"].as_array().unwrap();
+        assert_eq!(routes[2]["action"], "reject");
+        assert_eq!(routes[2]["mode"], "and");
+        assert_eq!(routes[2]["rules"][1], rules[0]["rules"][1]);
+        assert_eq!(routes[2]["rules"][2], rules[0]["rules"][2]);
+        assert_eq!(routes[3]["outbound"], "antigravity");
+    }
+
+    #[test]
+    fn all_google_keeps_normal_dns_for_dedicated_service_hosts() {
+        let c = build(&Options {
+            proxy_all_google: true,
+            dns_in: true,
+            dns_redirect: true,
+            ..base_opts()
+        });
+        let dns_rules = c["dns"]["rules"].as_array().unwrap();
+        let bypass = &dns_rules[0];
+        assert_eq!(bypass["server"], "doh");
+        assert!(bypass.get("query_type").is_none());
+        for host in [
+            "smtp.gmail.com",
+            "imap.googlemail.com",
+            "smtp.google.com",
+            "time1.google.com",
+            "mtalk.google.com",
+        ] {
+            assert!(bypass["domain"].as_array().unwrap().contains(&json!(host)));
+            assert!(google_dns_bypass(host));
+            assert!(google_domains().matches(host), "{host} still uses the explicit proxy");
+        }
+        assert!(bypass["domain_suffix"].as_array().unwrap().contains(&json!("aspmx.l.google.com")));
+        assert!(google_dns_bypass("alt1.aspmx.l.google.com"));
+        assert!(google_dns_bypass("alt2.gmail-smtp-in.l.google.com"));
+        assert!(!google_dns_bypass("notaspmx.l.google.com"));
+        assert!(!google_dns_bypass("mail.google.com"));
+        assert_eq!(dns_rules[1]["query_type"], "A");
+        assert_eq!(dns_rules[2]["query_type"], json!(["AAAA", "HTTPS", "SVCB"]));
+        assert_eq!(c["dns"]["final"], "doh");
     }
 
     #[test]

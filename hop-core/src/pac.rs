@@ -1,4 +1,4 @@
-//! PAC-сервер: http://127.0.0.1:1403/proxy.pac. Выбирает прокси для ИИ и пользовательских доменов.
+//! PAC-сервер: http://127.0.0.1:1403/proxy.pac. Выбирает прокси для ИИ, Google и пользовательских доменов.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -11,13 +11,26 @@ use std::time::Duration;
 use crate::applog::log;
 use crate::singbox_config::{
     ANTHROPIC, ANTIGRAVITY_DIRECT_GOOGLEAPIS, ANTIGRAVITY_SUFFIXES, OPENAI,
-    antigravity_exact_hosts,
+    antigravity_exact_hosts, google_domains,
 };
 
 pub const PORT_PAC: u16 = 1403;
 pub const PAC_URL: &str = "http://127.0.0.1:1403/proxy.pac";
 
-pub fn pac_text(main_port: u16, antigravity_port: u16, custom_domains: &[String]) -> String {
+pub fn pac_url(proxy_all_google: bool) -> &'static str {
+    if proxy_all_google {
+        "http://127.0.0.1:1403/proxy.pac?google=all"
+    } else {
+        PAC_URL
+    }
+}
+
+pub fn pac_text(
+    main_port: u16,
+    antigravity_port: u16,
+    custom_domains: &[String],
+    proxy_all_google: bool,
+) -> String {
     let exact: BTreeMap<_, _> = antigravity_exact_hosts()
         .iter()
         .map(|name| (name, true))
@@ -28,9 +41,41 @@ pub fn pac_text(main_port: u16, antigravity_port: u16, custom_domains: &[String]
         .copied()
         .chain(custom_domains.iter().map(String::as_str))
         .collect();
+    let (google_matcher, google_route) = if proxy_all_google {
+        let google = google_domains();
+        let exact: BTreeMap<_, _> = google.exact.iter().map(|host| (host, true)).collect();
+        let suffixes: BTreeMap<_, _> = google.suffixes.iter().map(|host| (host, true)).collect();
+        (
+            format!(
+                r#"var googleHosts = {};
+var googleSuffixes = {};
+function isGoogleDomain(host) {{
+  if (googleHosts[host] === true) return true;
+  while (true) {{
+    if (googleSuffixes[host] === true) return true;
+    var dot = host.indexOf(".");
+    if (dot === -1) return false;
+    host = host.slice(dot + 1);
+  }}
+}}
+"#,
+                serde_json::json!(exact),
+                serde_json::json!(suffixes),
+            ),
+            format!("  if (isGoogleDomain(host)) return \"PROXY 127.0.0.1:{antigravity_port}\";\n"),
+        )
+    } else {
+        (
+            String::new(),
+            format!(
+                "  if (matchesSuffix(host, {})) return \"DIRECT\";\n",
+                serde_json::json!(ANTIGRAVITY_DIRECT_GOOGLEAPIS),
+            ),
+        )
+    };
     format!(
         r#"var antigravityHosts = {};
-function matchesSuffix(host, suffixes) {{
+{google_matcher}function matchesSuffix(host, suffixes) {{
   for (var i = 0; i < suffixes.length; i++) {{
     if (host == suffixes[i] || dnsDomainIs(host, "." + suffixes[i])) return true;
   }}
@@ -38,8 +83,7 @@ function matchesSuffix(host, suffixes) {{
 }}
 function FindProxyForURL(url, host) {{
   host = host.toLowerCase().replace(/\.$/, "");
-  if (matchesSuffix(host, {})) return "DIRECT";
-  if (antigravityHosts[host] === true || matchesSuffix(host, {})) {{
+{google_route}  if (antigravityHosts[host] === true || matchesSuffix(host, {})) {{
     return "PROXY 127.0.0.1:{antigravity_port}";
   }}
   if (matchesSuffix(host, {})) return "PROXY 127.0.0.1:{main_port}; DIRECT";
@@ -47,7 +91,6 @@ function FindProxyForURL(url, host) {{
 }}
 "#,
         serde_json::json!(exact),
-        serde_json::json!(ANTIGRAVITY_DIRECT_GOOGLEAPIS),
         serde_json::json!(ANTIGRAVITY_SUFFIXES),
         serde_json::json!(suffixes),
     )
@@ -144,7 +187,7 @@ mod tests {
     #[test]
     fn pac_has_ai_and_custom_domains() {
         let custom = vec!["cursor.sh".to_string()];
-        let p = pac_text(1500, 1414, &custom);
+        let p = pac_text(1500, 1414, &custom, false);
         assert!(p.contains("claude.ai"));
         assert!(p.contains("chatgpt.com"));
         assert!(p.contains("antigravity.google"));
@@ -165,11 +208,45 @@ mod tests {
         assert!(!p.contains("1414; DIRECT"));
         assert!(p.contains("PROXY 127.0.0.1:1500; DIRECT"));
         assert!(p.contains("return \"DIRECT\""));
+        assert!(!p.contains("googleSuffixes"));
+    }
+
+    #[test]
+    fn all_google_pac_uses_antigravity_without_direct_fallback() {
+        let p = pac_text(1500, 1414, &["cursor.sh".into()], true);
+        let suffixes = p
+            .lines()
+            .find_map(|line| line.strip_prefix("var googleSuffixes = "))
+            .unwrap()
+            .trim_end_matches(';');
+        let suffixes: BTreeMap<String, bool> = serde_json::from_str(suffixes).unwrap();
+        for suffix in [
+            "google.co.uk",
+            "googleapis.com",
+            "googleapis.cn",
+            "googlevideo.com",
+            "youtube.com.br",
+            "gstatic.com",
+            "run.app",
+        ] {
+            assert_eq!(suffixes.get(suffix), Some(&true), "{suffix}");
+        }
+        assert!(!suffixes.contains_key("example.org"));
+        assert!(!p.contains("\"drive.googleapis.com\""));
+        assert!(p.contains("if (isGoogleDomain(host)) return \"PROXY 127.0.0.1:1414\";"));
+        assert!(p.contains("PROXY 127.0.0.1:1500; DIRECT"));
+        assert!(p.contains("\"cursor.sh\""));
+    }
+
+    #[test]
+    fn pac_url_changes_with_google_mode() {
+        assert_eq!(pac_url(false), PAC_URL);
+        assert_eq!(pac_url(true), format!("{PAC_URL}?google=all"));
     }
 
     #[test]
     fn pac_server_serves_and_stops_cleanly() {
-        let body = Arc::new(Mutex::new(pac_text(1400, 1414, &[])));
+        let body = Arc::new(Mutex::new(pac_text(1400, 1414, &[], false)));
         let srv = start_on(0, body).expect("bind free port");
         let addr = srv.addr();
 

@@ -12,8 +12,8 @@ use windows::core::PWSTR;
 
 use hop_core::CorePaths;
 use hop_core::applog::log;
-use hop_core::pac::PAC_URL;
-use hop_core::settings::write_atomic;
+use hop_core::pac::pac_url;
+use hop_core::settings::{Settings, write_atomic};
 
 /// Четыре значения настройки прокси.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +57,7 @@ pub fn restore_target(backup: Option<&Conf>, main_port: u16) -> Conf {
 }
 
 fn is_ours(c: &Conf) -> bool {
-    c.pac_url == PAC_URL
+    c.pac_url == pac_url(false) || c.pac_url == pac_url(true)
 }
 
 fn applied(c: &Conf) -> bool {
@@ -159,7 +159,7 @@ pub fn apply(paths: &CorePaths) -> Result<()> {
         flags: PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL,
         server: String::new(),
         bypass: cur.bypass,
-        pac_url: PAC_URL.to_string(),
+        pac_url: pac_url(Settings::load(&paths.settings()).proxy_all_google).to_string(),
     })
 }
 

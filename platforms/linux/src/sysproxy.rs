@@ -8,7 +8,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use hop_core::applog::log;
-use hop_core::pac::PAC_URL;
+use hop_core::pac::{PAC_URL, pac_url};
 use hop_core::settings::write_atomic;
 use serde::{Deserialize, Serialize};
 
@@ -56,9 +56,9 @@ pub fn parse_gsettings_value(raw: &str) -> String {
 }
 
 /// Проверяет, указывает ли строка (в т.ч. в кавычках из `gsettings`) на наш PAC URL.
-pub fn is_our_pac_url(raw: &str, pac_url: &str) -> bool {
+pub fn is_our_pac_url(raw: &str, configured_url: &str) -> bool {
     let v = parse_gsettings_value(raw);
-    !v.is_empty() && (v == pac_url || v == PAC_URL)
+    !v.is_empty() && (v == configured_url || v == PAC_URL || v == pac_url(true))
 }
 
 /// Разбирает секцию `[Proxy Settings]` из содержимого `kioslaverc`.
@@ -778,6 +778,15 @@ Proxy Config Script=http://ignored.local/pac
             "http://127.0.0.1:1403/proxy.pac"
         );
         assert!(is_our_pac_url("'http://127.0.0.1:1403/proxy.pac'", PAC_URL));
+        assert!(is_our_pac_url(
+            "'http://127.0.0.1:1403/proxy.pac?google=all'",
+            PAC_URL
+        ));
+        assert!(is_our_pac_url(PAC_URL, pac_url(true)));
+        assert!(!is_our_pac_url(
+            "http://127.0.0.1:1403/proxy.pac?google=other",
+            PAC_URL
+        ));
         assert!(!is_our_pac_url("'http://127.0.0.1:9999/other.pac'", PAC_URL));
         assert!(!is_our_pac_url("''", PAC_URL));
     }

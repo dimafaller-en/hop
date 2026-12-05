@@ -53,6 +53,7 @@ const ID_DETECT_PROXY: i32 = 117;
 const ID_CLEAR_PROXY: i32 = 118;
 const ID_IMPORT: i32 = 119;
 const ID_EXPORT: i32 = 120;
+const ID_PROXY_ALL_GOOGLE: i32 = 121;
 const WM_RESULT: u32 = WM_APP + 1;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 const WM_DETECT_RESULT: u32 = WM_APP + 3;
@@ -73,6 +74,7 @@ struct Ctx {
     preset_gemini: HWND,
     preset_dev: HWND,
     preset_design: HWND,
+    proxy_all_google: HWND,
     domains: HWND,
     ads_allow: HWND,
     chk_anthropic: HWND,
@@ -170,6 +172,7 @@ unsafe fn reload_form_fields(c: &Ctx, cfg: &UserConfig) {
             (c.preset_gemini, cfg.presets.gemini),
             (c.preset_dev, cfg.presets.dev_ai),
             (c.preset_design, cfg.presets.design),
+            (c.proxy_all_google, cfg.proxy_all_google),
             (c.chk_anthropic, cfg.check_targets.anthropic),
             (c.chk_openai, cfg.check_targets.openai),
             (c.chk_ag, cfg.check_targets.antigravity),
@@ -322,6 +325,7 @@ unsafe fn set_controls_enabled(c: &Ctx, on: bool) {
             c.preset_gemini,
             c.preset_dev,
             c.preset_design,
+            c.proxy_all_google,
             c.domains,
             c.ads_allow,
             c.chk_anthropic,
@@ -418,7 +422,7 @@ unsafe fn run(core: Arc<Core>, guard: &mut OpenGuard) -> windows::core::Result<(
             left: 0,
             top: 0,
             right: 520,
-            bottom: 628,
+            bottom: 652,
         };
         AdjustWindowRectEx(&mut r, style, false, ex)?;
         let (ww, wh) = (r.right - r.left, r.bottom - r.top);
@@ -435,6 +439,7 @@ unsafe fn run(core: Arc<Core>, guard: &mut OpenGuard) -> windows::core::Result<(
             preset_gemini: HWND::default(),
             preset_dev: HWND::default(),
             preset_design: HWND::default(),
+            proxy_all_google: HWND::default(),
             domains: HWND::default(),
             ads_allow: HWND::default(),
             chk_anthropic: HWND::default(),
@@ -670,6 +675,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     (334, 206, 150, 20),
                     ID_PRESET_DESIGN,
                 );
+                c.proxy_all_google = checkbox(
+                    hwnd,
+                    "Все сервисы Google через Hop",
+                    current.proxy_all_google,
+                    (16, 230, 260, 20),
+                    ID_PROXY_ALL_GOOGLE,
+                );
 
                 child(
                     hwnd,
@@ -677,7 +689,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     "Свои домены (по одному на строку):",
                     0,
                     0,
-                    (16, 236, 488, 18),
+                    (16, 260, 488, 18),
                     203,
                 );
                 c.domains = child(
@@ -688,7 +700,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         | WS_VSCROLL.0
                         | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
                     WS_EX_CLIENTEDGE.0,
-                    (16, 258, 488, 74),
+                    (16, 282, 488, 74),
                     ID_DOMAINS,
                 );
 
@@ -698,7 +710,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     "Исключения антирекламы — не блокировать (по одному домену на строку):",
                     0,
                     0,
-                    (16, 342, 488, 18),
+                    (16, 366, 488, 18),
                     207,
                 );
                 c.ads_allow = child(
@@ -709,7 +721,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         | WS_VSCROLL.0
                         | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
                     WS_EX_CLIENTEDGE.0,
-                    (16, 364, 488, 74),
+                    (16, 388, 488, 74),
                     ID_ADS_ALLOW,
                 );
 
@@ -719,53 +731,53 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     "Проверять доступность (для статуса в трее и автопереключения):",
                     0,
                     0,
-                    (16, 450, 488, 18),
+                    (16, 474, 488, 18),
                     204,
                 );
                 c.chk_anthropic = checkbox(
                     hwnd,
                     "Anthropic",
                     current.check_targets.anthropic,
-                    (16, 472, 120, 20),
+                    (16, 496, 120, 20),
                     ID_CHK_ANTHROPIC,
                 );
                 c.chk_openai = checkbox(
                     hwnd,
                     "OpenAI",
                     current.check_targets.openai,
-                    (146, 472, 110, 20),
+                    (146, 496, 110, 20),
                     ID_CHK_OPENAI,
                 );
                 c.chk_ag = checkbox(
                     hwnd,
                     "Antigravity",
                     current.check_targets.antigravity,
-                    (266, 472, 130, 20),
+                    (266, 496, 130, 20),
                     ID_CHK_AG,
                 );
 
-                child(hwnd, w!("STATIC"), "Основной порт:", 0, 0, (16, 508, 102, 20), 205);
+                child(hwnd, w!("STATIC"), "Основной порт:", 0, 0, (16, 532, 102, 20), 205);
                 c.main_port = child(
                     hwnd,
                     w!("EDIT"),
                     &current.main_port.to_string(),
                     WS_TABSTOP.0 | ES_NUMBER as u32,
                     WS_EX_CLIENTEDGE.0,
-                    (120, 504, 72, 24),
+                    (120, 528, 72, 24),
                     ID_MAIN_PORT,
                 );
-                child(hwnd, w!("STATIC"), "Порт Antigravity:", 0, 0, (224, 508, 108, 20), 206);
+                child(hwnd, w!("STATIC"), "Порт Antigravity:", 0, 0, (224, 532, 108, 20), 206);
                 c.ag_port = child(
                     hwnd,
                     w!("EDIT"),
                     &current.antigravity_port.to_string(),
                     WS_TABSTOP.0 | ES_NUMBER as u32,
                     WS_EX_CLIENTEDGE.0,
-                    (334, 504, 72, 24),
+                    (334, 528, 72, 24),
                     ID_AG_PORT,
                 );
 
-                c.err = child(hwnd, w!("STATIC"), "", 0, 0, (16, 542, 488, 34), ID_ERROR);
+                c.err = child(hwnd, w!("STATIC"), "", 0, 0, (16, 566, 488, 34), ID_ERROR);
 
                 c.import_btn = child(
                     hwnd,
@@ -773,7 +785,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     "Импорт…",
                     WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
                     0,
-                    (16, 584, 96, 28),
+                    (16, 608, 96, 28),
                     ID_IMPORT,
                 );
                 c.export_btn = child(
@@ -782,7 +794,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     "Экспорт…",
                     WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
                     0,
-                    (120, 584, 96, 28),
+                    (120, 608, 96, 28),
                     ID_EXPORT,
                 );
                 c.save = child(
@@ -791,7 +803,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     "Сохранить",
                     WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
                     0,
-                    (320, 584, 88, 28),
+                    (320, 608, 88, 28),
                     ID_SAVE,
                 );
                 c.cancel = child(
@@ -800,7 +812,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     "Отмена",
                     WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
                     0,
-                    (416, 584, 88, 28),
+                    (416, 608, 88, 28),
                     ID_CANCEL,
                 );
                 LRESULT(0)
@@ -832,6 +844,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     pg_h,
                     pd_h,
                     pds_h,
+                    proxy_all_google_h,
                     ca_h,
                     co_h,
                     cag_h,
@@ -852,6 +865,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         c.preset_gemini,
                         c.preset_dev,
                         c.preset_design,
+                        c.proxy_all_google,
                         c.chk_anthropic,
                         c.chk_openai,
                         c.chk_ag,
@@ -1001,6 +1015,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         dev_ai: is_checked(pd_h),
                         design: is_checked(pds_h),
                     };
+                    let proxy_all_google = is_checked(proxy_all_google_h);
                     let check_targets = CheckTargets {
                         anthropic: is_checked(ca_h),
                         openai: is_checked(co_h),
@@ -1024,6 +1039,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         udp_link,
                         proxy_link,
                         presets,
+                        proxy_all_google,
                         custom_domains,
                         ads_allow,
                         check_targets,

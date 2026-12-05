@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use hop_core::pac::PAC_URL;
+use hop_core::pac::{PAC_URL, pac_url};
 use hop_core::settings::Settings;
 use hop_core::state::State;
 use hop_core::{CorePaths, Platform, SingBoxController};
@@ -71,7 +71,12 @@ impl Platform for LinuxPlatform {
             .linux_paths(Some(paths))
             .ok_or_else(|| anyhow::anyhow!("не удалось определить XDG-пути Linux"))?;
         let st = Settings::load(&paths.settings());
-        sysproxy::apply(&linux_paths, PAC_URL, st.main_port, st.antigravity_port)
+        sysproxy::apply(
+            &linux_paths,
+            pac_url(st.proxy_all_google),
+            st.main_port,
+            st.antigravity_port,
+        )
     }
 
     fn sysproxy_restore(&self, paths: &CorePaths, _main_port: u16) -> Result<()> {

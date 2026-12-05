@@ -1456,6 +1456,7 @@ mod tests {
             dns_in_up: AtomicBool::new(false),
             sni_up: AtomicBool::new(false),
             custom_domains: Arc::new(Mutex::new(Vec::new())),
+            proxy_all_google: Arc::new(AtomicBool::new(false)),
             sni_main_port: Arc::new(std::sync::atomic::AtomicU16::new(1400)),
             supervisor: OnceLock::new(),
             config_gen: AtomicU64::new(1),

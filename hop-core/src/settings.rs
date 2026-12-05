@@ -111,6 +111,8 @@ pub struct Settings {
     pub antigravity_port: u16,
     /// Быстрые пресеты доменов.
     pub presets: DomainPresets,
+    /// Направлять все известные домены Google через Hop.
+    pub proxy_all_google: bool,
     /// Дополнительные пользовательские домены (суффиксы), направляемые через прокси.
     pub custom_domains: Vec<String>,
     /// Какие сервисы проверять для статуса выхода.
@@ -136,6 +138,7 @@ impl Default for Settings {
             main_port: DEFAULT_MAIN_PORT,
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             presets: DomainPresets::default(),
+            proxy_all_google: false,
             custom_domains: Vec::new(),
             check_targets: CheckTargets::default(),
             ads_block: false,

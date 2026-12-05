@@ -180,6 +180,7 @@ mod tests {
     fn sample_settings() -> Settings {
         Settings {
             exit: ExitSetting::OwnUdp,
+            proxy_all_google: true,
             main_port: 1500,
             antigravity_port: 1514,
             presets: DomainPresets {
@@ -218,6 +219,7 @@ mod tests {
         assert_eq!(parsed.version, PROFILE_VERSION);
         assert!(parsed.servers.is_some());
         assert_eq!(parsed.settings.main_port, 1500);
+        assert!(parsed.settings.proxy_all_google);
         assert_eq!(parsed.settings.antigravity_port, 1514);
         assert_eq!(parsed.settings.custom_domains, vec!["cursor.sh", "perplexity.ai"]);
 

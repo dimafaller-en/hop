@@ -950,6 +950,7 @@ mod linux_exec {
                 udp_link: udp_raw,
                 proxy_link: proxy_raw,
                 presets: existing_settings.presets,
+                proxy_all_google: existing_settings.proxy_all_google,
                 custom_domains,
                 ads_allow: existing_settings.ads_allow,
                 check_targets: existing_settings.check_targets,
@@ -1016,6 +1017,7 @@ mod linux_exec {
                         bind_interface: iface.as_deref(),
                         main_port: settings.main_port,
                         antigravity_port: settings.antigravity_port,
+                        proxy_all_google: settings.proxy_all_google,
                         custom_domains: &effective_domains,
                         ads: None,
                         dns_in: false,
@@ -1509,6 +1511,7 @@ mod linux_exec {
             st.check_interval_sec = profile.settings.check_interval_sec;
         }
         st.presets = profile.settings.presets;
+        st.proxy_all_google = profile.settings.proxy_all_google;
         st.custom_domains = profile.settings.custom_domains;
         st.ads_allow = profile.settings.ads_allow;
         st.check_targets = profile.settings.check_targets;
@@ -1552,6 +1555,7 @@ mod linux_exec {
                         bind_interface: iface.as_deref(),
                         main_port: st.main_port,
                         antigravity_port: st.antigravity_port,
+                        proxy_all_google: st.proxy_all_google,
                         custom_domains: &effective_domains,
                         ads: None,
                         dns_in: false,
@@ -1850,6 +1854,7 @@ mod tests {
                 udp_link: "hy2://pass@host:443".into(),
                 proxy_link: String::new(),
                 presets: DomainPresets::default(),
+                proxy_all_google: false,
                 custom_domains: vec![],
                 ads_allow: vec![],
                 check_targets: CheckTargets::default(),

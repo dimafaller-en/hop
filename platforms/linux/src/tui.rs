@@ -127,6 +127,7 @@ pub enum SettingsField {
     PresetGemini,
     PresetDevAi,
     PresetDesign,
+    ProxyAllGoogle,
     CustomDomains,
     TargetAnthropic,
     TargetOpenAi,
@@ -140,7 +141,7 @@ pub enum SettingsField {
 }
 
 impl SettingsField {
-    pub const ALL: [SettingsField; 17] = [
+    pub const ALL: [SettingsField; 18] = [
         Self::UdpLink,
         Self::TcpLink,
         Self::ProxyLink,
@@ -148,6 +149,7 @@ impl SettingsField {
         Self::PresetGemini,
         Self::PresetDevAi,
         Self::PresetDesign,
+        Self::ProxyAllGoogle,
         Self::CustomDomains,
         Self::TargetAnthropic,
         Self::TargetOpenAi,
@@ -178,6 +180,7 @@ impl SettingsField {
             Self::PresetGemini
                 | Self::PresetDevAi
                 | Self::PresetDesign
+                | Self::ProxyAllGoogle
                 | Self::TargetAnthropic
                 | Self::TargetOpenAi
                 | Self::TargetAntigravity
@@ -200,12 +203,13 @@ impl SettingsField {
             Self::TcpLink => 1,
             Self::ProxyLink | Self::DetectProxyBtn => 2,
             Self::PresetGemini | Self::PresetDevAi | Self::PresetDesign => 3,
-            Self::CustomDomains => 4,
-            Self::TargetAnthropic | Self::TargetOpenAi | Self::TargetAntigravity => 5,
-            Self::MainPort => 6,
-            Self::AgPort => 7,
-            Self::SaveBtn | Self::CancelBtn => 8,
-            Self::ExportBtn | Self::ImportBtn => 9,
+            Self::ProxyAllGoogle => 4,
+            Self::CustomDomains => 5,
+            Self::TargetAnthropic | Self::TargetOpenAi | Self::TargetAntigravity => 6,
+            Self::MainPort => 7,
+            Self::AgPort => 8,
+            Self::SaveBtn | Self::CancelBtn => 9,
+            Self::ExportBtn | Self::ImportBtn => 10,
         }
     }
 }
@@ -325,6 +329,7 @@ pub struct SettingsForm {
     pub tcp_link: TextInput,
     pub proxy_link: TextInput,
     pub presets: DomainPresets,
+    pub proxy_all_google: bool,
     pub custom_domains: TextInput,
     pub check_targets: CheckTargets,
     pub main_port: TextInput,
@@ -348,6 +353,7 @@ impl SettingsForm {
             tcp_link: TextInput::new(&cfg.own_link),
             proxy_link: TextInput::new(&cfg.proxy_link),
             presets: cfg.presets,
+            proxy_all_google: cfg.proxy_all_google,
             custom_domains: TextInput::new(cfg.custom_domains.join(", ")),
             check_targets: cfg.check_targets,
             main_port: TextInput::new(cfg.main_port.to_string()),
@@ -370,6 +376,7 @@ impl SettingsForm {
         self.tcp_link.set(&cfg.own_link);
         self.proxy_link.set(&cfg.proxy_link);
         self.presets = cfg.presets;
+        self.proxy_all_google = cfg.proxy_all_google;
         self.custom_domains.set(cfg.custom_domains.join(", "));
         self.check_targets = cfg.check_targets;
         self.main_port.set(cfg.main_port.to_string());
@@ -394,6 +401,7 @@ impl SettingsForm {
             SettingsField::PresetGemini => self.presets.gemini = !self.presets.gemini,
             SettingsField::PresetDevAi => self.presets.dev_ai = !self.presets.dev_ai,
             SettingsField::PresetDesign => self.presets.design = !self.presets.design,
+            SettingsField::ProxyAllGoogle => self.proxy_all_google = !self.proxy_all_google,
             SettingsField::TargetAnthropic => {
                 self.check_targets.anthropic = !self.check_targets.anthropic;
             }
@@ -434,6 +442,7 @@ impl SettingsForm {
             udp_link: self.udp_link.value.trim().to_string(),
             proxy_link: self.proxy_link.value.trim().to_string(),
             presets: self.presets,
+            proxy_all_google: self.proxy_all_google,
             custom_domains,
             ads_allow: self.ads_allow.clone(),
             check_targets: self.check_targets,
@@ -1658,7 +1667,7 @@ impl App {
         let input_w = body_area.width.saturating_sub(24).max(16) as usize;
         let proxy_input_w = body_area.width.saturating_sub(35).max(12) as usize;
 
-        let mut lines: Vec<(usize, Line<'static>)> = Vec::with_capacity(10);
+        let mut lines: Vec<(usize, Line<'static>)> = Vec::with_capacity(11);
 
         lines.push((
             0,
@@ -1708,6 +1717,15 @@ impl App {
 
         lines.push((
             4,
+            Line::from(render_checkbox(
+                "Все сервисы Google через Hop",
+                form.proxy_all_google,
+                form.focus == SettingsField::ProxyAllGoogle,
+            )),
+        ));
+
+        lines.push((
+            5,
             render_input_row(
                 "Свои домены:  ",
                 &form.custom_domains,
@@ -1717,7 +1735,7 @@ impl App {
         ));
 
         lines.push((
-            5,
+            6,
             Line::from(vec![
                 Span::styled("Проверять:    ", Style::default().fg(Color::Gray)),
                 render_checkbox(
@@ -1741,17 +1759,17 @@ impl App {
         ));
 
         lines.push((
-            6,
+            7,
             render_input_row("Основной порт:", &form.main_port, form.focus == SettingsField::MainPort, 10),
         ));
         lines.push((
-            7,
+            8,
             render_input_row("Порт AG:      ", &form.ag_port, form.focus == SettingsField::AgPort, 10),
         ));
 
         let save_label = if form.saving { " [Сохранение…] " } else { " [Сохранить] " };
         lines.push((
-            8,
+            9,
             Line::from(vec![
                 Span::raw("              "),
                 Span::styled(
@@ -1775,7 +1793,7 @@ impl App {
         ));
 
         lines.push((
-            9,
+            10,
             Line::from(vec![
                 Span::styled("Профиль .hop: ", Style::default().fg(Color::Gray)),
                 Span::styled(
@@ -1841,10 +1859,19 @@ impl App {
                         });
                     }
                     4 => self.hits.push(HitBox {
+                        rect: Rect::new(
+                            body_area.x,
+                            y,
+                            line.width().min(usize::from(body_area.width)) as u16,
+                            1,
+                        ),
+                        action: ClickAction::FocusSettingsField(SettingsField::ProxyAllGoogle),
+                    }),
+                    5 => self.hits.push(HitBox {
                         rect: Rect::new(body_area.x, y, body_area.width, 1),
                         action: ClickAction::FocusSettingsField(SettingsField::CustomDomains),
                     }),
-                    5 => {
+                    6 => {
                         let x0 = body_area.x + 14;
                         self.hits.push(HitBox {
                             rect: Rect::new(x0, y, 15, 1),
@@ -1859,15 +1886,15 @@ impl App {
                             action: ClickAction::FocusSettingsField(SettingsField::TargetAntigravity),
                         });
                     }
-                    6 => self.hits.push(HitBox {
+                    7 => self.hits.push(HitBox {
                         rect: Rect::new(body_area.x, y, body_area.width, 1),
                         action: ClickAction::FocusSettingsField(SettingsField::MainPort),
                     }),
-                    7 => self.hits.push(HitBox {
+                    8 => self.hits.push(HitBox {
                         rect: Rect::new(body_area.x, y, body_area.width, 1),
                         action: ClickAction::FocusSettingsField(SettingsField::AgPort),
                     }),
-                    8 => {
+                    9 => {
                         let x0 = body_area.x + 14;
                         self.hits.push(HitBox {
                             rect: Rect::new(x0, y, 14, 1),
@@ -1878,7 +1905,7 @@ impl App {
                             action: ClickAction::FocusSettingsField(SettingsField::CancelBtn),
                         });
                     }
-                    9 => {
+                    10 => {
                         let x0 = body_area.x + 14;
                         self.hits.push(HitBox {
                             rect: Rect::new(x0, y, 16, 1),
@@ -1953,11 +1980,16 @@ impl App {
             };
             frame.render_widget(Paragraph::new(status_line), status_area);
 
+            let (action_key, action) = if form_ref.focus.is_checkbox() {
+                ("Пробел", " вкл/выкл  ")
+            } else {
+                ("Ctrl+F", " автопоиск  ")
+            };
             let hint = Line::from(vec![
                 Span::styled("Tab/↑↓", Style::default().fg(Color::Cyan)),
                 Span::styled(" поле  ", Style::default().fg(Color::DarkGray)),
-                Span::styled("Ctrl+F", Style::default().fg(Color::Cyan)),
-                Span::styled(" автопоиск  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(action_key, Style::default().fg(Color::Cyan)),
+                Span::styled(action, Style::default().fg(Color::DarkGray)),
                 Span::styled("Ctrl+S", Style::default().fg(Color::Cyan)),
                 Span::styled(" сохранить  ", Style::default().fg(Color::DarkGray)),
                 Span::styled("Esc", Style::default().fg(Color::Cyan)),
@@ -3069,6 +3101,7 @@ mod tests {
                 own_link: "vless://uuid@tcp.example:443".into(),
                 udp_link: "hysteria2://pass@udp.example:443?sni=udp.example".into(),
                 proxy_link: String::new(),
+                proxy_all_google: false,
                 presets: DomainPresets {
                     gemini: true,
                     dev_ai: false,
@@ -3197,6 +3230,38 @@ mod tests {
         app.handle_key(key(KeyCode::Char(' ')), now);
         assert!(app.settings_form.as_ref().unwrap().presets.dev_ai);
 
+        app.handle_key(key(KeyCode::Tab), now);
+        app.handle_key(key(KeyCode::Tab), now);
+        assert_eq!(
+            app.settings_form.as_ref().unwrap().focus,
+            SettingsField::ProxyAllGoogle
+        );
+        assert!(!app.settings_form.as_ref().unwrap().proxy_all_google);
+        app.handle_key(key(KeyCode::Char(' ')), now);
+        assert!(app.settings_form.as_ref().unwrap().proxy_all_google);
+
+        let mut term = Terminal::new(TestBackend::new(48, 14)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let hit = app
+            .hits
+            .iter()
+            .find(|hit| {
+                hit.action == ClickAction::FocusSettingsField(SettingsField::ProxyAllGoogle)
+            })
+            .unwrap()
+            .rect;
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: hit.right() - 1,
+                row: hit.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            now,
+        );
+        assert!(!app.settings_form.as_ref().unwrap().proxy_all_google);
+        app.handle_key(key(KeyCode::Enter), now);
+
         // Некорректный порт вызывает ошибку валидации и не отправляет SaveConfig.
         let form = app.settings_form.as_mut().unwrap();
         form.main_port.set("80");
@@ -3212,6 +3277,7 @@ mod tests {
                 assert_eq!(cfg.main_port, 1500);
                 assert_eq!(cfg.proxy_link, "socks5://127.0.0.1:1080");
                 assert!(cfg.presets.dev_ai);
+                assert!(cfg.proxy_all_google);
             }
             other => panic!("ожидался SaveConfig, получено {other:?}"),
         }
@@ -3312,8 +3378,10 @@ mod tests {
 
         let mut updated_cfg = sample_state().config;
         updated_cfg.main_port = 1550;
+        updated_cfg.proxy_all_google = true;
         app.on_import_profile_result(Ok((true, updated_cfg)), now);
         assert_eq!(app.settings_form.as_ref().unwrap().main_port.value, "1550");
+        assert!(app.settings_form.as_ref().unwrap().proxy_all_google);
         assert!(app.settings_form.as_ref().unwrap().error.is_none());
 
         // Рендер настроек с открытым prompt не паникует.

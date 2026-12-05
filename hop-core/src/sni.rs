@@ -1,6 +1,6 @@
 //! Пересыльщик для DNS-подмены: 127.0.0.2:443.
 //!
-//! DNS Hop (sing-box, 127.0.0.2:53) отвечает на ИИ-домены адресом 127.0.0.2. Программа, которая
+//! DNS Hop (sing-box, 127.0.0.2:53) отвечает на проксируемые домены адресом 127.0.0.2. Программа, которая
 //! не слушает системный прокси (например, часть приложения Claude), приходит сюда с обычным TLS.
 //! Читаем ClientHello, берём имя сервера (SNI), пускаем только разрешённые домены и отдаём
 //! соединение в sing-box через CONNECT на 127.0.0.1:<main_port>.
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::applog::log;
 use crate::singbox_config::{
     ANTHROPIC, ANTIGRAVITY_DIRECT_GOOGLEAPIS, ANTIGRAVITY_SUFFIXES, LOCAL_IP, OPENAI,
-    antigravity_exact_hosts,
+    antigravity_exact_hosts, google_dns_bypass, google_domains,
 };
 
 pub const PORT_SNI: u16 = 443;
@@ -82,8 +82,9 @@ impl Drop for ConnGuard {
 pub fn start(
     main_port: Arc<AtomicU16>,
     custom_domains: Arc<Mutex<Vec<String>>>,
+    proxy_all_google: Arc<AtomicBool>,
 ) -> Option<SniServer> {
-    start_on(LOCAL_IP, PORT_SNI, main_port, custom_domains)
+    start_on(LOCAL_IP, PORT_SNI, main_port, custom_domains, proxy_all_google)
 }
 
 /// Поднимает пересыльщик на указанном адресе и порту (`0` — любой свободный порт).
@@ -92,6 +93,7 @@ pub fn start_on(
     port: u16,
     main_port: Arc<AtomicU16>,
     custom_domains: Arc<Mutex<Vec<String>>>,
+    proxy_all_google: Arc<AtomicBool>,
 ) -> Option<SniServer> {
     let listener = match TcpListener::bind((ip, port)) {
         Ok(l) => l,
@@ -138,6 +140,7 @@ pub fn start_on(
                     }
                     let domains = custom_domains.clone();
                     let main_p = main_port.clone();
+                    let all_google = proxy_all_google.clone();
                     let conns_c = conns2.clone();
                     let stop_c = stop2.clone();
                     std::thread::spawn(move || {
@@ -148,7 +151,15 @@ pub fn start_on(
                         }
                         let extra = domains.lock().unwrap().clone();
                         let port_now = main_p.load(Ordering::Relaxed);
-                        if let Err(e) = handle(s, port_now, &extra, id, &conns_c, &stop_c)
+                        if let Err(e) = handle(
+                            s,
+                            port_now,
+                            &extra,
+                            &all_google,
+                            id,
+                            &conns_c,
+                            &stop_c,
+                        )
                             && !stop_c.load(Ordering::SeqCst)
                         {
                             log(format!("подмена DNS: {e}"));
@@ -215,6 +226,7 @@ fn handle(
     client: TcpStream,
     main_port: u16,
     custom: &[String],
+    proxy_all_google: &AtomicBool,
     conn_id: u64,
     conns: &ActiveConns,
     stop: &AtomicBool,
@@ -230,7 +242,7 @@ fn handle(
         Some(h) => h,
         None => return Err(io::Error::other("нет имени сервера в ClientHello")),
     };
-    if !allowed(&host, custom) {
+    if !allowed(&host, custom, proxy_all_google.load(Ordering::Relaxed)) {
         return Err(io::Error::other(format!(
             "{host}: не разрешённый домен, закрыто"
         )));
@@ -380,7 +392,10 @@ fn matches_any_suffix<'a>(host: &str, suffixes: impl IntoIterator<Item = &'a str
         .any(|d| host == d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
 }
 
-pub(crate) fn allowed(host: &str, custom: &[String]) -> bool {
+pub(crate) fn allowed(host: &str, custom: &[String], proxy_all_google: bool) -> bool {
+    if proxy_all_google && google_domains().matches(host) {
+        return !google_dns_bypass(host);
+    }
     if matches_any_suffix(host, ANTIGRAVITY_DIRECT_GOOGLEAPIS.iter().copied()) {
         return false;
     }
@@ -506,28 +521,60 @@ mod tests {
     #[test]
     fn allow_list() {
         let custom = vec!["cursor.sh".to_string()];
-        assert!(allowed("claude.ai", &custom));
-        assert!(allowed("a-cdn.claude.ai", &custom));
-        assert!(allowed("antigravity.google", &custom));
-        assert!(allowed("cloudcode-pa.googleapis.com", &custom));
-        assert!(allowed("daily-cloudcode-pa.sandbox.googleapis.com", &custom));
-        assert!(allowed("jetski-webchannel.googleapis.com", &custom));
-        assert!(allowed("foo.cloudcode-pa.googleapis.com", &custom));
-        assert!(!allowed("drive.googleapis.com", &custom));
-        assert!(!allowed("maps.googleapis.com", &custom));
-        assert!(!allowed("translate.googleapis.com", &custom));
-        assert!(!allowed("update.googleapis.com", &custom));
-        assert!(!allowed("storage.googleapis.com", &custom));
-        assert!(allowed("api.cursor.sh", &custom));
-        assert!(allowed("accounts.google.com", &custom));
-        assert!(allowed("accounts.google.co.uk", &custom));
-        assert!(allowed("myaccount.google.com", &custom));
-        assert!(!allowed("accounts.google.com.example.org", &custom));
-        assert!(!allowed("mail.google.com", &custom));
-        assert!(allowed("chatgpt.com", &custom));
-        assert!(!allowed("notclaude.ai", &custom));
-        assert!(!allowed("ya.ru", &custom));
-        assert!(!allowed("claude.ai.evil.com", &custom));
+        assert!(allowed("claude.ai", &custom, false));
+        assert!(allowed("a-cdn.claude.ai", &custom, false));
+        assert!(allowed("antigravity.google", &custom, false));
+        assert!(allowed("cloudcode-pa.googleapis.com", &custom, false));
+        assert!(allowed("daily-cloudcode-pa.sandbox.googleapis.com", &custom, false));
+        assert!(allowed("jetski-webchannel.googleapis.com", &custom, false));
+        assert!(allowed("foo.cloudcode-pa.googleapis.com", &custom, false));
+        assert!(!allowed("drive.googleapis.com", &custom, false));
+        assert!(!allowed("maps.googleapis.com", &custom, false));
+        assert!(!allowed("translate.googleapis.com", &custom, false));
+        assert!(!allowed("update.googleapis.com", &custom, false));
+        assert!(!allowed("storage.googleapis.com", &custom, false));
+        assert!(allowed("api.cursor.sh", &custom, false));
+        assert!(allowed("accounts.google.com", &custom, false));
+        assert!(allowed("accounts.google.co.uk", &custom, false));
+        assert!(allowed("myaccount.google.com", &custom, false));
+        assert!(!allowed("accounts.google.com.example.org", &custom, false));
+        assert!(!allowed("mail.google.com", &custom, false));
+        assert!(allowed("chatgpt.com", &custom, false));
+        assert!(!allowed("notclaude.ai", &custom, false));
+        assert!(!allowed("ya.ru", &custom, false));
+        assert!(!allowed("claude.ai.evil.com", &custom, false));
+    }
+
+    #[test]
+    fn all_google_sni_admits_only_matching_names_and_existing_routes() {
+        let custom = vec!["cursor.sh".to_owned()];
+        for host in [
+            "drive.googleapis.com",
+            "mail.google.com",
+            "www.google.co.uk",
+            "fonts.gstatic.com",
+            "i.ytimg.com",
+            "r1.googlevideo.com",
+            "OHTTP-Relay-SafeBrowsing-Chrome.Google.Fastly-Edge.Com.",
+            "api.cursor.sh",
+            "claude.ai",
+        ] {
+            let host = parse_sni(&hello(host, 50)).unwrap();
+            assert!(allowed(&host, &custom, true), "{host}");
+        }
+        for host in [
+            "notgoogle.com",
+            "google.co.uk.example.org",
+            "example.app",
+            "ya.ru",
+            "smtp.gmail.com",
+            "pop.googlemail.com",
+            "alt1.aspmx.l.google.com",
+            "time.google.com",
+            "alt8-mtalk.google.com",
+        ] {
+            assert!(!allowed(host, &custom, true), "{host}");
+        }
     }
 
     #[test]
@@ -541,7 +588,8 @@ mod tests {
     fn sni_server_starts_and_stops_cleanly() {
         let main_port = Arc::new(AtomicU16::new(1400));
         let custom = Arc::new(Mutex::new(Vec::new()));
-        let srv = start_on("127.0.0.1", 0, main_port, custom).expect("bind free port");
+        let srv = start_on("127.0.0.1", 0, main_port, custom, Arc::new(AtomicBool::new(false)))
+            .expect("bind free port");
         let addr = srv.addr();
 
         // Подключаемся и отправляем не-TLS, сервер не падает и закрывает соединение.

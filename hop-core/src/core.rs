@@ -69,6 +69,7 @@ pub struct UserConfig {
     pub udp_link: String,
     pub proxy_link: String,
     pub presets: DomainPresets,
+    pub proxy_all_google: bool,
     pub custom_domains: Vec<String>,
     pub ads_allow: Vec<String>,
     pub check_targets: CheckTargets,
@@ -108,6 +109,7 @@ pub struct Shared {
     pub sni_up: AtomicBool,
     /// Актуальный список доменов для SNI-пересыльщика.
     pub custom_domains: Arc<Mutex<Vec<String>>>,
+    pub proxy_all_google: Arc<AtomicBool>,
     /// Актуальный основной порт для SNI-пересыльщика.
     pub sni_main_port: Arc<AtomicU16>,
     /// Контроллер процесса sing-box (ставится после старта supervisor).
@@ -260,6 +262,7 @@ pub(crate) fn apply_config_locked(shared: &Shared) -> Result<()> {
             main_port: st.main_port,
             antigravity_port: st.antigravity_port,
             custom_domains: &domains,
+            proxy_all_google: st.proxy_all_google,
             ads: ads.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
             dns_in,
             dns_redirect,
@@ -339,10 +342,11 @@ impl Core {
 
         let domains = settings.effective_domains();
         let custom_domains = Arc::new(Mutex::new(domains.clone()));
+        let proxy_all_google = Arc::new(AtomicBool::new(settings.proxy_all_google));
         let sni_main_port = Arc::new(AtomicU16::new(settings.main_port));
         let (dns_in_up, sni_srv, sni_up) = if platform.supports_dns_sni() {
             let dns_ok = probe_dns_port();
-            let srv = sni::start(sni_main_port.clone(), custom_domains.clone());
+            let srv = sni::start(sni_main_port.clone(), custom_domains.clone(), proxy_all_google.clone());
             let sni_ok = srv.is_some();
             (dns_ok, srv, sni_ok)
         } else {
@@ -369,6 +373,7 @@ impl Core {
                     main_port: settings.main_port,
                     antigravity_port: settings.antigravity_port,
                     custom_domains: &domains,
+                    proxy_all_google: settings.proxy_all_google,
                     ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
                     dns_in: dns_in_up,
                     dns_redirect,
@@ -392,6 +397,7 @@ impl Core {
             settings.main_port,
             settings.antigravity_port,
             &domains,
+            settings.proxy_all_google,
         )));
         let ports = supervisor_ports(settings.main_port, settings.antigravity_port);
         let shared = Arc::new(Shared {
@@ -414,6 +420,7 @@ impl Core {
             sni_up: AtomicBool::new(sni_up),
             custom_domains,
             sni_main_port,
+            proxy_all_google,
             supervisor: OnceLock::new(),
             config_gen: AtomicU64::new(1),
             net_gen: AtomicU64::new(1),
@@ -494,6 +501,7 @@ impl Core {
             udp_link: srv.own_udp.map(|s| s.link).unwrap_or_default(),
             proxy_link: srv.proxy.map(|s| s.link).unwrap_or_default(),
             presets: st.presets,
+            proxy_all_google: st.proxy_all_google,
             custom_domains: st.custom_domains,
             ads_allow: st.ads_allow,
             check_targets: st.check_targets,
@@ -597,6 +605,7 @@ impl Core {
                 st.main_port = input.main_port;
                 st.antigravity_port = input.antigravity_port;
                 st.presets = input.presets;
+                st.proxy_all_google = input.proxy_all_google;
                 st.custom_domains = input.custom_domains;
                 st.ads_allow = normalized_ads_allow;
                 st.check_targets = input.check_targets;
@@ -605,6 +614,7 @@ impl Core {
             }
             *self.shared.servers.lock().unwrap() = new_servers;
             *self.shared.custom_domains.lock().unwrap() = effective_domains.clone();
+            self.shared.proxy_all_google.store(input.proxy_all_google, Ordering::SeqCst);
             self.shared
                 .sni_main_port
                 .store(input.main_port, Ordering::SeqCst);
@@ -612,6 +622,7 @@ impl Core {
                 input.main_port,
                 input.antigravity_port,
                 &effective_domains,
+                input.proxy_all_google,
             );
             self.supervisor
                 .set_ports(supervisor_ports(input.main_port, input.antigravity_port));
@@ -681,6 +692,7 @@ impl Core {
                 main_port: input.main_port,
                 antigravity_port: input.antigravity_port,
                 custom_domains: &effective_domains,
+                proxy_all_google: input.proxy_all_google,
                 ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
                 dns_in,
                 dns_redirect,
@@ -714,6 +726,7 @@ impl Core {
             st.main_port = input.main_port;
             st.antigravity_port = input.antigravity_port;
             st.presets = input.presets;
+            st.proxy_all_google = input.proxy_all_google;
             st.custom_domains = input.custom_domains;
             st.ads_allow = normalized_ads_allow;
             st.check_targets = input.check_targets;
@@ -732,6 +745,7 @@ impl Core {
         self.shared.config_gen.fetch_add(1, Ordering::SeqCst);
         *self.shared.servers.lock().unwrap() = new_servers.clone();
         *self.shared.custom_domains.lock().unwrap() = effective_domains.clone();
+        self.shared.proxy_all_google.store(input.proxy_all_google, Ordering::SeqCst);
         self.shared
             .sni_main_port
             .store(input.main_port, Ordering::SeqCst);
@@ -739,6 +753,7 @@ impl Core {
             input.main_port,
             input.antigravity_port,
             &effective_domains,
+            input.proxy_all_google,
         );
         {
             let mut cur = self.shared.bound_iface.lock().unwrap();
@@ -834,6 +849,7 @@ impl Core {
             udp_link,
             proxy_link,
             presets: profile.settings.presets,
+            proxy_all_google: profile.settings.proxy_all_google,
             custom_domains: profile.settings.custom_domains,
             ads_allow: profile.settings.ads_allow,
             check_targets: profile.settings.check_targets,
@@ -1273,6 +1289,7 @@ mod tests {
         clear.main_port = 1500;
         clear.antigravity_port = 1514;
         clear.presets.gemini = true;
+        clear.proxy_all_google = true;
         clear.custom_domains = vec!["example.org".into()];
         clear.ads_allow = vec!["https://Metrika.Yandex.ru/".into()];
         clear.check_targets = CheckTargets {
@@ -1292,6 +1309,8 @@ mod tests {
         assert_eq!(cur.main_port, 1500);
         assert_eq!(cur.antigravity_port, 1514);
         assert!(cur.presets.gemini);
+        assert!(cur.proxy_all_google);
+        assert!(Settings::load(&paths.settings()).proxy_all_google);
         assert_eq!(cur.custom_domains, vec!["example.org".to_string()]);
         assert_eq!(cur.ads_allow, vec!["metrika.yandex.ru".to_string()]);
         assert_eq!(

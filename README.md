@@ -98,6 +98,7 @@ Hop проверит конфигурацию через `sing-box`, подни�
   - **Gemini / AI Studio** (`gemini.google.com`, `aistudio.google.com`, `makersuite.google.com`, `generativelanguage.googleapis.com`, `alkalimakersuite-pa.clients6.google.com`)
   - **Dev ИИ** (`cursor.sh`, `cursor.com`, `cursor-cdn.com`, `copilot.github.com`, `githubcopilot.com`, `copilot-proxy.githubusercontent.com`)
   - **Дизайн / заметки** (`figma.com`, `notion.so`, `notion.site`, `notion.com`)
+- **Все сервисы Google через Hop** — направляет через прокси Поиск, Gmail, YouTube и другие известные домены Google, включая региональные адреса. По умолчанию флажок снят.
 - **Свои домены** — дополнительные сайты, которые тоже должны идти через прокси (по одному домену на строку). Поддомены подключаются автоматически.
 - **Исключения антирекламы** — домены, которые не нужно блокировать при включённой блокировке рекламы (по умолчанию `metrika.yandex.ru`, `analytics.google.com`, `ads.vk.com`, `ads.yandex.ru`).
 - **Проверять сервисы** — галочки **Anthropic**, **OpenAI** и **Antigravity** определяют, какие сервисы проверяются каждые 30 секунд и влияют на цвет значка и автопереключение.

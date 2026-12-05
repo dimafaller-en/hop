@@ -13,6 +13,8 @@ pub struct UserConfigDto {
     pub udp_link: String,
     pub proxy_link: String,
     pub presets: DomainPresets,
+    #[serde(default)]
+    pub proxy_all_google: bool,
     pub custom_domains: Vec<String>,
     pub ads_allow: Vec<String>,
     pub check_targets: CheckTargets,
@@ -27,6 +29,7 @@ impl From<&UserConfig> for UserConfigDto {
             udp_link: c.udp_link.clone(),
             proxy_link: c.proxy_link.clone(),
             presets: c.presets,
+            proxy_all_google: c.proxy_all_google,
             custom_domains: c.custom_domains.clone(),
             ads_allow: c.ads_allow.clone(),
             check_targets: c.check_targets,
@@ -49,6 +52,7 @@ impl From<UserConfigDto> for UserConfig {
             udp_link: d.udp_link,
             proxy_link: d.proxy_link,
             presets: d.presets,
+            proxy_all_google: d.proxy_all_google,
             custom_domains: d.custom_domains,
             ads_allow: d.ads_allow,
             check_targets: d.check_targets,
@@ -410,6 +414,7 @@ mod tests {
                     dev_ai: false,
                     design: true,
                 },
+                proxy_all_google: true,
                 custom_domains: vec!["example.com".into()],
                 ads_allow: vec!["allowed.example".into()],
                 check_targets: CheckTargets::default(),
@@ -421,6 +426,14 @@ mod tests {
             service_mode: "systemd".into(),
             service_enabled: true,
         }
+    }
+
+    #[test]
+    fn reads_config_without_google_routing_setting() {
+        let mut json = serde_json::to_value(sample_state().config).unwrap();
+        json.as_object_mut().unwrap().remove("proxy_all_google");
+        let config: UserConfigDto = serde_json::from_value(json).unwrap();
+        assert!(!config.proxy_all_google);
     }
 
     #[test]

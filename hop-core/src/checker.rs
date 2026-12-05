@@ -260,6 +260,7 @@ fn refresh_network(shared: &Shared) -> bool {
             main_port: st.main_port,
             antigravity_port: st.antigravity_port,
             custom_domains: &domains,
+            proxy_all_google: st.proxy_all_google,
             ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
             dns_in,
             dns_redirect,
