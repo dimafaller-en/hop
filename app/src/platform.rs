@@ -80,6 +80,47 @@ impl Platform for WinPlatform {
         netif::physical_default_network().map(|(_, s)| s)
     }
 
+    fn network_snapshot(&self) -> (Option<String>, Option<String>) {
+        netif::physical_default_network()
+            .map(|(name, sig)| (Some(name), Some(sig)))
+            .unwrap_or_default()
+    }
+
+    fn invalidate_dns_entries(&self, hosts: &[&str]) {
+        use hop_core::applog::log;
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
+        use windows::core::{s, w};
+
+        // Не сбрасываем кэш всей системы. Если точечная очистка недоступна,
+        // оставляем истечение TTL штатному резолверу Windows.
+        type FlushEntry = unsafe extern "system" fn(*const u16) -> i32;
+        // SAFETY: используем экспорт системной DNSAPI до освобождения библиотеки.
+        // Имена из списка сервисов передаются как строки UTF-16 с завершающим нулём.
+        unsafe {
+            let Ok(lib) = LoadLibraryExW(w!("dnsapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+                log("DNS: не удалось открыть dnsapi.dll");
+                return;
+            };
+            if let Some(ptr) = GetProcAddress(lib, s!("DnsFlushResolverCacheEntry_W")) {
+                let flush: FlushEntry = std::mem::transmute(ptr);
+                let mut count = 0;
+                for host in hosts {
+                    let name: Vec<u16> = host.encode_utf16().chain([0]).collect();
+                    if flush(name.as_ptr()) != 0 {
+                        count += 1;
+                    }
+                }
+                log(format!("DNS: сброс кэша Antigravity, успешно {count} из {}", hosts.len()));
+            } else {
+                log("DNS: точечная очистка кэша недоступна");
+            }
+            let _ = FreeLibrary(lib);
+        }
+    }
+
     fn supports_sysproxy(&self) -> bool {
         true
     }

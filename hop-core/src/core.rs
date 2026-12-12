@@ -46,6 +46,11 @@ pub trait Platform: Send + Sync + 'static {
     }
     fn physical_default_interface(&self) -> Option<String> { None }
     fn network_signature(&self) -> Option<String> { self.physical_default_interface() }
+    fn network_snapshot(&self) -> (Option<String>, Option<String>) {
+        (self.physical_default_interface(), self.network_signature())
+    }
+    /// После восстановления локального DNS удалить адреса, полученные у запасного DNS.
+    fn invalidate_dns_entries(&self, _hosts: &[&str]) {}
     fn supports_sysproxy(&self) -> bool { false }
     fn sysproxy_is_applied(&self) -> bool { false }
     fn sysproxy_apply(&self, _paths: &CorePaths) -> Result<()> { Ok(()) }
@@ -112,12 +117,31 @@ pub struct Shared {
     pub proxy_all_google: Arc<AtomicBool>,
     /// Актуальный основной порт для SNI-пересыльщика.
     pub sni_main_port: Arc<AtomicU16>,
+    /// Актуальный порт Antigravity для SNI-пересыльщика.
+    pub sni_antigravity_port: Arc<AtomicU16>,
     /// Контроллер процесса sing-box (ставится после старта supervisor).
     pub supervisor: OnceLock<Arc<dyn SingBoxController>>,
     /// Монотонный номер конфигурации: проверки со старым номером отбрасываются.
     pub config_gen: AtomicU64,
     /// Монотонный номер смены сети/пробуждения: отбрасывает устаревшие пробы.
     pub net_gen: AtomicU64,
+}
+
+impl Shared {
+    fn update_sni_routing(
+        &self,
+        domains: &[String],
+        proxy_all_google: bool,
+        main_port: u16,
+        antigravity_port: u16,
+    ) {
+        // SNI читает режим и порты под той же блокировкой.
+        let mut custom_domains = self.custom_domains.lock().unwrap();
+        *custom_domains = domains.to_vec();
+        self.proxy_all_google.store(proxy_all_google, Ordering::SeqCst);
+        self.sni_main_port.store(main_port, Ordering::SeqCst);
+        self.sni_antigravity_port.store(antigravity_port, Ordering::SeqCst);
+    }
 }
 
 pub(crate) fn can_use_sysproxy(shared: &Shared) -> bool {
@@ -331,9 +355,8 @@ impl Core {
         state.update(|s| s.current = default_exit);
 
         let (iface, net_sig) = if has_any {
-            let i = platform.physical_default_interface();
+            let (i, sig) = platform.network_snapshot();
             log_iface(&i);
-            let sig = platform.network_signature();
             (i, sig)
         } else {
             (None, None)
@@ -344,9 +367,15 @@ impl Core {
         let custom_domains = Arc::new(Mutex::new(domains.clone()));
         let proxy_all_google = Arc::new(AtomicBool::new(settings.proxy_all_google));
         let sni_main_port = Arc::new(AtomicU16::new(settings.main_port));
+        let sni_antigravity_port = Arc::new(AtomicU16::new(settings.antigravity_port));
         let (dns_in_up, sni_srv, sni_up) = if platform.supports_dns_sni() {
             let dns_ok = probe_dns_port();
-            let srv = sni::start(sni_main_port.clone(), custom_domains.clone(), proxy_all_google.clone());
+            let srv = sni::start_with_ports(
+                sni_main_port.clone(),
+                sni_antigravity_port.clone(),
+                custom_domains.clone(),
+                proxy_all_google.clone(),
+            );
             let sni_ok = srv.is_some();
             (dns_ok, srv, sni_ok)
         } else {
@@ -420,6 +449,7 @@ impl Core {
             sni_up: AtomicBool::new(sni_up),
             custom_domains,
             sni_main_port,
+            sni_antigravity_port,
             proxy_all_google,
             supervisor: OnceLock::new(),
             config_gen: AtomicU64::new(1),
@@ -613,11 +643,12 @@ impl Core {
                 st.save(&self.shared.paths.settings())?;
             }
             *self.shared.servers.lock().unwrap() = new_servers;
-            *self.shared.custom_domains.lock().unwrap() = effective_domains.clone();
-            self.shared.proxy_all_google.store(input.proxy_all_google, Ordering::SeqCst);
-            self.shared
-                .sni_main_port
-                .store(input.main_port, Ordering::SeqCst);
+            self.shared.update_sni_routing(
+                &effective_domains,
+                input.proxy_all_google,
+                input.main_port,
+                input.antigravity_port,
+            );
             *self.shared.pac_body.lock().unwrap() = pac::pac_text(
                 input.main_port,
                 input.antigravity_port,
@@ -666,8 +697,7 @@ impl Core {
             udp_parsed.is_some(),
             proxy_parsed.is_some(),
         );
-        let iface = self.shared.platform.physical_default_interface();
-        let net_sig = self.shared.platform.network_signature();
+        let (iface, net_sig) = self.shared.platform.network_snapshot();
         let (ads_opt, dns_in, dns_redirect, dns_server, dns_bootstrap) = {
             let mut st = self.shared.settings.lock().unwrap().clone();
             st.ads_allow = normalized_ads_allow.clone();
@@ -744,11 +774,12 @@ impl Core {
 
         self.shared.config_gen.fetch_add(1, Ordering::SeqCst);
         *self.shared.servers.lock().unwrap() = new_servers.clone();
-        *self.shared.custom_domains.lock().unwrap() = effective_domains.clone();
-        self.shared.proxy_all_google.store(input.proxy_all_google, Ordering::SeqCst);
-        self.shared
-            .sni_main_port
-            .store(input.main_port, Ordering::SeqCst);
+        self.shared.update_sni_routing(
+            &effective_domains,
+            input.proxy_all_google,
+            input.main_port,
+            input.antigravity_port,
+        );
         *self.shared.pac_body.lock().unwrap() = pac::pac_text(
             input.main_port,
             input.antigravity_port,
@@ -1308,6 +1339,7 @@ mod tests {
         let cur = core.current_config();
         assert_eq!(cur.main_port, 1500);
         assert_eq!(cur.antigravity_port, 1514);
+        assert_eq!(core.shared.sni_antigravity_port.load(Ordering::SeqCst), 1514);
         assert!(cur.presets.gemini);
         assert!(cur.proxy_all_google);
         assert!(Settings::load(&paths.settings()).proxy_all_google);

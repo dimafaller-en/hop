@@ -1458,6 +1458,7 @@ mod tests {
             custom_domains: Arc::new(Mutex::new(Vec::new())),
             proxy_all_google: Arc::new(AtomicBool::new(false)),
             sni_main_port: Arc::new(std::sync::atomic::AtomicU16::new(1400)),
+            sni_antigravity_port: Arc::new(std::sync::atomic::AtomicU16::new(1414)),
             supervisor: OnceLock::new(),
             config_gen: AtomicU64::new(1),
             net_gen: AtomicU64::new(1),

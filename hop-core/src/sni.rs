@@ -3,7 +3,7 @@
 //! DNS Hop (sing-box, 127.0.0.2:53) отвечает на проксируемые домены адресом 127.0.0.2. Программа, которая
 //! не слушает системный прокси (например, часть приложения Claude), приходит сюда с обычным TLS.
 //! Читаем ClientHello, берём имя сервера (SNI), пускаем только разрешённые домены и отдаём
-//! соединение в sing-box через CONNECT на 127.0.0.1:<main_port>.
+//! соединение в sing-box через CONNECT на основной порт или порт Antigravity.
 //! TLS не расшифровывается: байты ClientHello пересылаются как есть.
 
 use std::collections::HashMap;
@@ -95,6 +95,40 @@ pub fn start_on(
     custom_domains: Arc<Mutex<Vec<String>>>,
     proxy_all_google: Arc<AtomicBool>,
 ) -> Option<SniServer> {
+    start_on_with_ports(
+        ip,
+        port,
+        main_port.clone(),
+        main_port,
+        custom_domains,
+        proxy_all_google,
+    )
+}
+
+pub(crate) fn start_with_ports(
+    main_port: Arc<AtomicU16>,
+    antigravity_port: Arc<AtomicU16>,
+    custom_domains: Arc<Mutex<Vec<String>>>,
+    proxy_all_google: Arc<AtomicBool>,
+) -> Option<SniServer> {
+    start_on_with_ports(
+        LOCAL_IP,
+        PORT_SNI,
+        main_port,
+        antigravity_port,
+        custom_domains,
+        proxy_all_google,
+    )
+}
+
+fn start_on_with_ports(
+    ip: &str,
+    port: u16,
+    main_port: Arc<AtomicU16>,
+    antigravity_port: Arc<AtomicU16>,
+    custom_domains: Arc<Mutex<Vec<String>>>,
+    proxy_all_google: Arc<AtomicBool>,
+) -> Option<SniServer> {
     let listener = match TcpListener::bind((ip, port)) {
         Ok(l) => l,
         Err(e) => {
@@ -140,6 +174,7 @@ pub fn start_on(
                     }
                     let domains = custom_domains.clone();
                     let main_p = main_port.clone();
+                    let antigravity_p = antigravity_port.clone();
                     let all_google = proxy_all_google.clone();
                     let conns_c = conns2.clone();
                     let stop_c = stop2.clone();
@@ -149,17 +184,17 @@ pub fn start_on(
                             let _ = s.shutdown(Shutdown::Both);
                             return;
                         }
-                        let extra = domains.lock().unwrap().clone();
-                        let port_now = main_p.load(Ordering::Relaxed);
-                        if let Err(e) = handle(
-                            s,
-                            port_now,
-                            &extra,
-                            &all_google,
-                            id,
-                            &conns_c,
-                            &stop_c,
-                        )
+                        let route = |host: &str| {
+                            let domains = domains.lock().unwrap();
+                            upstream_port(
+                                host,
+                                &domains,
+                                all_google.load(Ordering::Relaxed),
+                                main_p.load(Ordering::Relaxed),
+                                antigravity_p.load(Ordering::Relaxed),
+                            )
+                        };
+                        if let Err(e) = handle(s, route, id, &conns_c, &stop_c)
                             && !stop_c.load(Ordering::SeqCst)
                         {
                             log(format!("подмена DNS: {e}"));
@@ -224,9 +259,7 @@ fn pump(mut from: TcpStream, mut to: TcpStream) {
 
 fn handle(
     client: TcpStream,
-    main_port: u16,
-    custom: &[String],
-    proxy_all_google: &AtomicBool,
+    route: impl FnOnce(&str) -> Option<u16>,
     conn_id: u64,
     conns: &ActiveConns,
     stop: &AtomicBool,
@@ -242,14 +275,14 @@ fn handle(
         Some(h) => h,
         None => return Err(io::Error::other("нет имени сервера в ClientHello")),
     };
-    if !allowed(&host, custom, proxy_all_google.load(Ordering::Relaxed)) {
+    let Some(port) = route(&host) else {
         return Err(io::Error::other(format!(
             "{host}: не разрешённый домен, закрыто"
         )));
-    }
+    };
 
     let mut up = TcpStream::connect_timeout(
-        &([127, 0, 0, 1], main_port).into(),
+        &([127, 0, 0, 1], port).into(),
         Duration::from_secs(5),
     )?;
     if let Ok(uc) = up.try_clone() {
@@ -392,23 +425,33 @@ fn matches_any_suffix<'a>(host: &str, suffixes: impl IntoIterator<Item = &'a str
         .any(|d| host == d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
 }
 
-pub(crate) fn allowed(host: &str, custom: &[String], proxy_all_google: bool) -> bool {
+fn upstream_port(
+    host: &str,
+    custom: &[String],
+    proxy_all_google: bool,
+    main_port: u16,
+    antigravity_port: u16,
+) -> Option<u16> {
     if proxy_all_google && google_domains().matches(host) {
-        return !google_dns_bypass(host);
+        return (!google_dns_bypass(host)).then_some(antigravity_port);
     }
     if matches_any_suffix(host, ANTIGRAVITY_DIRECT_GOOGLEAPIS.iter().copied()) {
-        return false;
+        return None;
     }
-    antigravity_exact_hosts().contains(host)
-        || matches_any_suffix(
-            host,
-            ANTHROPIC
-                .iter()
-                .chain(OPENAI)
-                .chain(ANTIGRAVITY_SUFFIXES)
-                .copied()
-                .chain(custom.iter().map(String::as_str)),
-        )
+    if antigravity_exact_hosts().contains(host)
+        || matches_any_suffix(host, ANTIGRAVITY_SUFFIXES.iter().copied())
+    {
+        return Some(antigravity_port);
+    }
+    matches_any_suffix(
+        host,
+        ANTHROPIC
+            .iter()
+            .chain(OPENAI)
+            .copied()
+            .chain(custom.iter().map(String::as_str)),
+    )
+    .then_some(main_port)
 }
 
 /// Ждёт ответ прокси на CONNECT: строка статуса 200 и пустая строка.
@@ -519,35 +562,54 @@ mod tests {
     }
 
     #[test]
-    fn allow_list() {
-        let custom = vec!["cursor.sh".to_string()];
-        assert!(allowed("claude.ai", &custom, false));
-        assert!(allowed("a-cdn.claude.ai", &custom, false));
-        assert!(allowed("antigravity.google", &custom, false));
-        assert!(allowed("cloudcode-pa.googleapis.com", &custom, false));
-        assert!(allowed("daily-cloudcode-pa.sandbox.googleapis.com", &custom, false));
-        assert!(allowed("jetski-webchannel.googleapis.com", &custom, false));
-        assert!(allowed("foo.cloudcode-pa.googleapis.com", &custom, false));
-        assert!(!allowed("drive.googleapis.com", &custom, false));
-        assert!(!allowed("maps.googleapis.com", &custom, false));
-        assert!(!allowed("translate.googleapis.com", &custom, false));
-        assert!(!allowed("update.googleapis.com", &custom, false));
-        assert!(!allowed("storage.googleapis.com", &custom, false));
-        assert!(allowed("api.cursor.sh", &custom, false));
-        assert!(allowed("accounts.google.com", &custom, false));
-        assert!(allowed("accounts.google.co.uk", &custom, false));
-        assert!(allowed("myaccount.google.com", &custom, false));
-        assert!(!allowed("accounts.google.com.example.org", &custom, false));
-        assert!(!allowed("mail.google.com", &custom, false));
-        assert!(allowed("chatgpt.com", &custom, false));
-        assert!(!allowed("notclaude.ai", &custom, false));
-        assert!(!allowed("ya.ru", &custom, false));
-        assert!(!allowed("claude.ai.evil.com", &custom, false));
+    fn sni_routes_allowlisted_hosts_without_all_google() {
+        let custom = vec!["cursor.sh".to_owned(), "maps.googleapis.com".to_owned()];
+        for host in ["claude.ai", "a-cdn.claude.ai", "chatgpt.com", "api.cursor.sh"] {
+            assert_eq!(
+                upstream_port(host, &custom, false, 1500, 1514),
+                Some(1500),
+                "{host}"
+            );
+        }
+        for host in [
+            "antigravity.google",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.sandbox.googleapis.com",
+            "jetski-webchannel.googleapis.com",
+            "foo.cloudcode-pa.googleapis.com",
+            "accounts.google.com",
+            "accounts.google.co.uk",
+            "myaccount.google.com",
+        ] {
+            assert_eq!(
+                upstream_port(host, &custom, false, 1500, 1514),
+                Some(1514),
+                "{host}"
+            );
+        }
+        for host in [
+            "drive.googleapis.com",
+            "maps.googleapis.com",
+            "translate.googleapis.com",
+            "update.googleapis.com",
+            "storage.googleapis.com",
+            "accounts.google.com.example.org",
+            "mail.google.com",
+            "notclaude.ai",
+            "ya.ru",
+            "claude.ai.evil.com",
+        ] {
+            assert_eq!(
+                upstream_port(host, &custom, false, 1500, 1514),
+                None,
+                "{host}"
+            );
+        }
     }
 
     #[test]
     fn all_google_sni_admits_only_matching_names_and_existing_routes() {
-        let custom = vec!["cursor.sh".to_owned()];
+        let custom = vec!["cursor.sh".to_owned(), "time.google.com".to_owned()];
         for host in [
             "drive.googleapis.com",
             "mail.google.com",
@@ -556,11 +618,20 @@ mod tests {
             "i.ytimg.com",
             "r1.googlevideo.com",
             "OHTTP-Relay-SafeBrowsing-Chrome.Google.Fastly-Edge.Com.",
-            "api.cursor.sh",
-            "claude.ai",
         ] {
             let host = parse_sni(&hello(host, 50)).unwrap();
-            assert!(allowed(&host, &custom, true), "{host}");
+            assert_eq!(
+                upstream_port(&host, &custom, true, 1500, 1514),
+                Some(1514),
+                "{host}"
+            );
+        }
+        for host in ["api.cursor.sh", "claude.ai", "chatgpt.com"] {
+            assert_eq!(
+                upstream_port(host, &custom, true, 1500, 1514),
+                Some(1500),
+                "{host}"
+            );
         }
         for host in [
             "notgoogle.com",
@@ -573,7 +644,11 @@ mod tests {
             "time.google.com",
             "alt8-mtalk.google.com",
         ] {
-            assert!(!allowed(host, &custom, true), "{host}");
+            assert_eq!(
+                upstream_port(host, &custom, true, 1500, 1514),
+                None,
+                "{host}"
+            );
         }
     }
 
@@ -603,5 +678,60 @@ mod tests {
         let _hanging = TcpStream::connect(addr).unwrap();
         srv.stop();
         assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn sni_connects_to_current_upstream_ports() {
+        let main = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let antigravity = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let new_antigravity = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let antigravity_port = Arc::new(AtomicU16::new(antigravity.local_addr().unwrap().port()));
+        let all_google = Arc::new(AtomicBool::new(false));
+        let srv = start_on_with_ports(
+            "127.0.0.1",
+            0,
+            Arc::new(AtomicU16::new(main.local_addr().unwrap().port())),
+            antigravity_port.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+            all_google.clone(),
+        )
+        .expect("bind free port");
+
+        let assert_connect = |host: &str, listener: &TcpListener| {
+            listener.set_nonblocking(true).unwrap();
+            let mut client = TcpStream::connect(srv.addr()).unwrap();
+            client.write_all(&hello(host, 50)).unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
+            let upstream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("{host}: no CONNECT on expected listener: {e}"),
+                }
+            };
+            upstream.set_nonblocking(false).unwrap();
+            let expected = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+            let mut request = vec![0; expected.len()];
+            Deadline {
+                s: &upstream,
+                until,
+            }
+            .read_exact(&mut request)
+            .unwrap();
+            assert_eq!(request.as_slice(), expected.as_bytes());
+        };
+
+        assert_connect("claude.ai", &main);
+        assert_connect("accounts.google.com", &antigravity);
+
+        antigravity_port.store(
+            new_antigravity.local_addr().unwrap().port(),
+            Ordering::SeqCst,
+        );
+        all_google.store(true, Ordering::SeqCst);
+        assert_connect("accounts.google.com", &new_antigravity);
+        assert_connect("drive.googleapis.com", &new_antigravity);
     }
 }

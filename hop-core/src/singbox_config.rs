@@ -86,7 +86,7 @@ pub const ANTIGRAVITY_API: &[&str] = &[
     "jetski-webchannel.googleapis.com",
 ];
 // Хосты входа в аккаунт Google и обмена токенами.
-const GOOGLE_ACCOUNT_HOSTS: &[&str] = &[
+pub(crate) const GOOGLE_ACCOUNT_HOSTS: &[&str] = &[
     "accounts.google.com",
     "myaccount.google.com",
     "auth.cloud.google",

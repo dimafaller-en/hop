@@ -253,7 +253,6 @@ fn run_loop(inner: &Inner) {
             log("sing-box: запущен");
 
             let ready_end = Instant::now() + READY_TIMEOUT;
-            let wait_port = ports[0];
             let mut ready = false;
             while Instant::now() < ready_end {
                 if inner.stopping() {
@@ -271,7 +270,8 @@ fn run_loop(inner: &Inner) {
                     log(&msg);
                     break 'run Some(msg);
                 }
-                if port_open(wait_port) {
+                // После сна клиенты сразу используют и основной порт, и порт Antigravity.
+                if ports.iter().copied().all(port_open) {
                     ready = true;
                     break;
                 }

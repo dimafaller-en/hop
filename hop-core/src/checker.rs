@@ -217,9 +217,33 @@ fn decide(
     Some(cur)
 }
 
+// При пробуждении Windows на несколько секунд теряет маршрут по умолчанию.
+// Сохраняем работающий DNS, пока Wi-Fi получает адрес, но ограничиваем ожидание.
+#[derive(Default)]
+struct InterfaceGrace(Option<Instant>);
+
+impl InterfaceGrace {
+    fn waiting(&mut self, missing: bool, now: Instant) -> bool {
+        if !missing {
+            self.0 = None;
+            return false;
+        }
+        now.duration_since(*self.0.get_or_insert(now)) < Duration::from_secs(6)
+    }
+}
+
+fn recovery_hosts(all_google: bool) -> Vec<&'static str> {
+    let mut names = singbox_config::ANTIGRAVITY_API.to_vec();
+    names.extend_from_slice(singbox_config::GOOGLE_ACCOUNT_HOSTS);
+    if all_google {
+        names.extend(["www.googleapis.com", "play.googleapis.com"]);
+    }
+    names
+}
+
 /// Если сменился физический адаптер или сигнатура сети — перегенерировать конфиг и перезапустить sing-box.
 /// Возвращает `true`, если `sing-box` был перезапущен.
-fn refresh_network(shared: &Shared) -> bool {
+fn refresh_network(shared: &Shared, network: (Option<String>, Option<String>)) -> bool {
     let Ok(_serial) = shared.server_lock.try_lock() else {
         return false;
     };
@@ -230,8 +254,7 @@ fn refresh_network(shared: &Shared) -> bool {
     if own.is_none() && udp.is_none() && proxy.is_none() {
         return false;
     }
-    let iface = shared.platform.physical_default_interface();
-    let net_sig = shared.platform.network_signature();
+    let (iface, net_sig) = network;
     let iface_changed = *shared.bound_iface.lock().unwrap() != iface;
     let sig_changed = *shared.bound_net_sig.lock().unwrap() != net_sig;
     if !iface_changed && !sig_changed {
@@ -344,8 +367,9 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
     let mut all_bad_sent = false;
     let mut override_wait: Option<Duration> = None;
     let mut fast_confirm_once = false;
-    let mut awaiting_iface = false;
-    let mut net_none_retries = 0u32;
+    let mut grace = InterfaceGrace::default();
+    let mut recovering = false;
+    let mut reapply = false;
     let mut wake_pending_restart = false;
 
     loop {
@@ -359,7 +383,6 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             Duration::from_secs(1)
         };
 
-        let mut reapply = false;
         let mut saw_server_changed = false;
         let mut saw_net_change = false;
         let mut saw_wake = false;
@@ -420,8 +443,8 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             all_bad_cycles = 0;
             all_bad_sent = false;
             fast_confirm_once = false;
-            awaiting_iface = false;
-            net_none_retries = 0;
+            recovering = false;
+            grace = InterfaceGrace::default();
             wake_pending_restart = false;
         }
         if saw_net_change || saw_wake {
@@ -431,8 +454,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             all_bad_cycles = 0;
             all_bad_sent = false;
             fast_confirm_once = true;
-            awaiting_iface = true;
-            net_none_retries = 0;
+            recovering = true;
             if saw_wake {
                 wake_pending_restart = true;
             }
@@ -442,24 +464,40 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
         if !snap0.has_any() {
             all_bad_cycles = 0;
             all_bad_sent = false;
-            awaiting_iface = false;
+            recovering = false;
+            grace = InterfaceGrace::default();
+            reapply = false;
             wake_pending_restart = false;
             continue;
         }
 
-        let net_restarted = refresh_network(shared);
-        if net_restarted {
+        let network = shared.platform.network_snapshot();
+        // Проверяем до перезаписи конфига. Даже плановая проверка может опередить
+        // уведомление Windows о смене маршрута.
+        let missing = network.0.is_none()
+            && (recovering || shared.bound_iface.lock().unwrap().is_some());
+        if grace.waiting(missing, Instant::now()) {
+            recovering = true;
+            override_wait = Some(Duration::from_secs(2));
+            continue;
+        }
+        if refresh_network(shared, network) {
             wake_pending_restart = false;
+            // Новые порты и DNS ещё не готовы. Продолжим по SingboxReady.
+            reapply = false;
+            continue;
         }
-        if awaiting_iface {
-            if shared.bound_iface.lock().unwrap().is_none() && net_none_retries < 3 {
-                net_none_retries += 1;
-                override_wait = Some(Duration::from_secs(2));
-                continue;
-            }
-            awaiting_iface = false;
-            net_none_retries = 0;
+        if !shared.state.snapshot().singbox.ready {
+            continue;
         }
+        if (reapply || wake_pending_restart)
+            && shared.dns_in_up.load(Ordering::SeqCst)
+            && shared.sni_up.load(Ordering::SeqCst)
+        {
+            let hosts = recovery_hosts(shared.proxy_all_google.load(Ordering::SeqCst));
+            shared.platform.invalidate_dns_entries(&hosts);
+        }
+        recovering = false;
 
         if reapply {
             let _g = shared.switch_lock.lock().unwrap();
@@ -499,6 +537,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             }
         }
 
+        reapply = false;
         let cfg_gen = shared.config_gen.load(Ordering::SeqCst);
         let net_gen = shared.net_gen.load(Ordering::SeqCst);
         let snap0 = shared.state.snapshot();
@@ -630,6 +669,36 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
 #[cfg(test)]
 mod decide_tests {
     use super::*;
+
+    #[test]
+    fn transient_wifi_gap_keeps_dns_running_until_route_returns() {
+        let start = Instant::now();
+        let mut grace = InterfaceGrace::default();
+        assert!(grace.waiting(true, start));
+        assert!(grace.waiting(true, start + Duration::from_secs(4)));
+        assert!(!grace.waiting(false, start + Duration::from_secs(5)));
+        assert!(grace.waiting(true, start + Duration::from_secs(7)));
+        assert!(!grace.waiting(true, start + Duration::from_secs(13)));
+        assert!(!grace.waiting(true, start + Duration::from_secs(14)));
+    }
+
+    #[test]
+    fn recovery_only_invalidates_routed_antigravity_hosts() {
+        let basic = recovery_hosts(false);
+        for host in [
+            "daily-cloudcode-pa.googleapis.com",
+            "oauth2.googleapis.com",
+            "jetski-webchannel.googleapis.com",
+            "aicode.googleapis.com",
+        ] {
+            assert!(basic.contains(&host));
+        }
+        for host in ["www.googleapis.com", "play.googleapis.com"] {
+            assert!(!basic.contains(&host));
+            assert!(recovery_hosts(true).contains(&host));
+        }
+        assert!(!recovery_hosts(true).contains(&"mail.google.com"));
+    }
 
     fn cc(
         own_bad: u32,
