@@ -113,6 +113,7 @@ pub fn exit_name(k: ExitKind) -> &'static str {
     match k {
         ExitKind::Own => "TCP (VLESS/Trojan)",
         ExitKind::OwnUdp => "UDP (Hysteria2)",
+        ExitKind::Fallback => "Резерв (TCP)",
         ExitKind::Proxy => "Прокси (VPN)",
     }
 }
@@ -160,10 +161,10 @@ pub fn switch_to(shared: &Shared, kind: ExitKind) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Counters {
-    bad: [u32; 3],
-    good: [u32; 3],
+    bad: [u32; 4],
+    good: [u32; 4],
 }
 
 fn idx(k: ExitKind) -> usize {
@@ -171,6 +172,7 @@ fn idx(k: ExitKind) -> usize {
         ExitKind::Own => 0,
         ExitKind::OwnUdp => 1,
         ExitKind::Proxy => 2,
+        ExitKind::Fallback => 3,
     }
 }
 
@@ -180,6 +182,7 @@ fn decide(
     has_own: bool,
     has_udp: bool,
     has_proxy: bool,
+    has_fallback: bool,
     current: Option<ExitKind>,
     good_now: &dyn Fn(ExitKind) -> bool,
     c: &Counters,
@@ -187,18 +190,22 @@ fn decide(
     if !has_own && !has_udp && !has_proxy {
         return None;
     }
-    let order: [ExitKind; 3] = match setting {
-        ExitSetting::Own if has_own => [ExitKind::Own, ExitKind::OwnUdp, ExitKind::Proxy],
-        ExitSetting::OwnUdp if has_udp => [ExitKind::OwnUdp, ExitKind::Own, ExitKind::Proxy],
-        ExitSetting::Proxy if has_proxy => [ExitKind::Proxy, ExitKind::OwnUdp, ExitKind::Own],
-        _ => [ExitKind::OwnUdp, ExitKind::Own, ExitKind::Proxy],
+    let order: &[ExitKind] = match setting {
+        ExitSetting::Own if has_own => &[ExitKind::Own, ExitKind::OwnUdp, ExitKind::Proxy],
+        ExitSetting::OwnUdp if has_udp => &[ExitKind::OwnUdp, ExitKind::Own, ExitKind::Proxy],
+        ExitSetting::Proxy if has_proxy => &[ExitKind::Proxy, ExitKind::OwnUdp, ExitKind::Own],
+        ExitSetting::Auto if has_fallback => &[
+            ExitKind::OwnUdp, ExitKind::Own, ExitKind::Fallback, ExitKind::Proxy,
+        ],
+        _ => &[ExitKind::OwnUdp, ExitKind::Own, ExitKind::Proxy],
     };
     let has = |k: ExitKind| match k {
         ExitKind::Own => has_own,
         ExitKind::OwnUdp => has_udp,
         ExitKind::Proxy => has_proxy,
+        ExitKind::Fallback => has_fallback,
     };
-    let avail: Vec<ExitKind> = order.into_iter().filter(|&k| has(k)).collect();
+    let avail: Vec<ExitKind> = order.iter().copied().filter(|&k| has(k)).collect();
 
     let cur = current.filter(|k| avail.contains(k)).unwrap_or(avail[0]);
     if c.bad[idx(cur)] >= 2
@@ -275,6 +282,7 @@ fn refresh_network(shared: &Shared, network: (Option<String>, Option<String>)) -
         &Options {
             own: own.as_ref(),
             own_udp: udp.as_ref(),
+            fallback: crate::core::parse_fallback(&servers).as_ref(),
             proxy: proxy.as_ref(),
             proxy_check_port: Some(proxy_chk_port),
             default_exit: snap.current,
@@ -362,7 +370,7 @@ pub fn spawn(shared: Arc<Shared>) -> (Sender<Msg>, JoinHandle<()>) {
 
 fn run(shared: &Shared, rx: Receiver<Msg>) {
     let mut c = Counters::default();
-    let mut last_text: [Option<String>; 3] = [None, None, None];
+    let mut last_text: [Option<String>; 4] = Default::default();
     let mut all_bad_cycles = 0u32;
     let mut all_bad_sent = false;
     let mut override_wait: Option<Duration> = None;
@@ -439,7 +447,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
 
         if saw_server_changed {
             c = Counters::default();
-            last_text = [None, None, None];
+            last_text = Default::default();
             all_bad_cycles = 0;
             all_bad_sent = false;
             fast_confirm_once = false;
@@ -450,7 +458,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
         if saw_net_change || saw_wake {
             shared.net_gen.fetch_add(1, Ordering::SeqCst);
             c = Counters::default();
-            last_text = [None, None, None];
+            last_text = Default::default();
             all_bad_cycles = 0;
             all_bad_sent = false;
             fast_confirm_once = true;
@@ -549,7 +557,9 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             continue;
         }
         let proxy_chk_port = shared.proxy_check_port.load(Ordering::SeqCst);
-        let (own, udp, proxy) = thread::scope(|s| {
+        let has_fallback = snap0.setting == ExitSetting::Auto && snap0.fallback_name.is_some();
+        let (own, udp, proxy, fallback) = thread::scope(|s| {
+            let f = has_fallback.then(|| s.spawn(|| check_exit(ExitKind::Fallback.check_port(), targets)));
             let w = has_own.then(|| s.spawn(|| check_exit(ExitKind::Own.check_port(), targets)));
             let u = has_udp.then(|| s.spawn(|| check_exit(ExitKind::OwnUdp.check_port(), targets)));
             let p = has_proxy.then(|| s.spawn(|| check_exit(proxy_chk_port, targets)));
@@ -557,6 +567,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
                 w.map(|h| h.join().unwrap()),
                 u.map(|h| h.join().unwrap()),
                 p.map(|h| h.join().unwrap()),
+                f.map(|h| h.join().unwrap()),
             )
         });
         let now = chrono::Local::now();
@@ -570,6 +581,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             s.own_check = own;
             s.own_udp_check = udp;
             s.proxy_check = proxy;
+            s.fallback_check = fallback;
             s.checked_at = Some(now);
             applied = true;
         });
@@ -587,6 +599,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             .map(|o| (ExitKind::Own, o))
             .into_iter()
             .chain(udp.map(|o| (ExitKind::OwnUdp, o)))
+            .chain(fallback.map(|o| (ExitKind::Fallback, o)))
             .chain(proxy.map(|o| (ExitKind::Proxy, o)))
             .collect();
         if results.is_empty() {
@@ -638,10 +651,10 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             }
         }
 
-        if fast_confirm_once {
+        if fast_confirm_once || has_fallback {
             fast_confirm_once = false;
             let configured_count =
-                usize::from(has_own) + usize::from(has_udp) + usize::from(has_proxy);
+                usize::from(has_own) + usize::from(has_udp) + usize::from(has_proxy) + usize::from(has_fallback);
             if configured_count > 1
                 && let Some(cur) = snap.current
                 && c.bad[idx(cur)] == 1
@@ -655,6 +668,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             snap.has_own(),
             snap.has_own_udp(),
             snap.has_proxy(),
+            has_fallback,
             snap.current,
             &good_now,
             &c,
@@ -709,9 +723,35 @@ mod decide_tests {
         proxy_good: u32,
     ) -> Counters {
         Counters {
-            bad: [own_bad, udp_bad, proxy_bad],
-            good: [own_good, udp_good, proxy_good],
+            bad: [own_bad, udp_bad, proxy_bad, 0],
+            good: [own_good, udp_good, proxy_good, 0],
         }
+    }
+
+    #[test]
+    fn reserve_bypasses_failed_relays_only_in_auto_and_returns_after_two_successes() {
+        use ExitKind::*;
+        let choose = |setting, current, counts: Counters| {
+            decide(setting, true, true, true, true, Some(current),
+                   &|k| counts.good[idx(k)] > 0, &counts)
+        };
+        let mut c = cc(1, 0, 1, 0, 0, 1);
+        c.good[idx(Fallback)] = 1;
+        assert_eq!(choose(ExitSetting::Auto, OwnUdp, c), Some(OwnUdp));
+        c.bad[idx(OwnUdp)] = 2;
+        assert_eq!(choose(ExitSetting::Auto, OwnUdp, c), Some(Fallback));
+        assert_eq!(choose(ExitSetting::OwnUdp, OwnUdp, c), Some(Proxy));
+        c.good[idx(Own)] = 1;
+        c.bad[idx(Own)] = 0;
+        assert_eq!(choose(ExitSetting::Auto, OwnUdp, c), Some(Own));
+        assert_eq!(choose(ExitSetting::Auto, Fallback, c), Some(Fallback));
+        c.good[idx(Own)] = 2;
+        assert_eq!(choose(ExitSetting::Auto, Fallback, c), Some(Own));
+        c.good[idx(Own)] = 0;
+        c.good[idx(Fallback)] = 0;
+        assert_eq!(choose(ExitSetting::Auto, OwnUdp, c), Some(Proxy));
+        c.bad[idx(Fallback)] = 2;
+        assert_eq!(choose(ExitSetting::Auto, Fallback, c), Some(Proxy));
     }
 
     #[test]
@@ -720,6 +760,7 @@ mod decide_tests {
         assert_eq!(
             decide(
                 ExitSetting::Auto,
+                false,
                 false,
                 false,
                 false,
@@ -740,7 +781,7 @@ mod decide_tests {
         let s = ExitSetting::Auto;
 
         assert_eq!(
-            decide(s, true, true, true, None, &all_ok, &cc(0, 0, 0, 0, 0, 0)),
+            decide(s, true, true, true, false, None, &all_ok, &cc(0, 0, 0, 0, 0, 0)),
             Some(ExitKind::OwnUdp)
         );
         assert_eq!(
@@ -749,6 +790,7 @@ mod decide_tests {
                 true,
                 true,
                 true,
+                false,
                 Some(ExitKind::OwnUdp),
                 &tcp_ok,
                 &cc(0, 1, 1, 0, 0, 1)
@@ -761,6 +803,7 @@ mod decide_tests {
                 true,
                 true,
                 true,
+                false,
                 Some(ExitKind::OwnUdp),
                 &tcp_ok,
                 &cc(0, 1, 2, 0, 0, 1)
@@ -773,6 +816,7 @@ mod decide_tests {
                 true,
                 true,
                 true,
+                false,
                 Some(ExitKind::OwnUdp),
                 &proxy_ok,
                 &cc(2, 0, 2, 0, 0, 1)
@@ -785,6 +829,7 @@ mod decide_tests {
                 true,
                 true,
                 true,
+                false,
                 Some(ExitKind::OwnUdp),
                 &none_ok,
                 &cc(5, 0, 5, 0, 5, 0)
@@ -797,6 +842,7 @@ mod decide_tests {
                 true,
                 true,
                 true,
+                false,
                 Some(ExitKind::Own),
                 &all_ok,
                 &cc(0, 3, 0, 1, 0, 1)
@@ -809,6 +855,7 @@ mod decide_tests {
                 true,
                 true,
                 true,
+                false,
                 Some(ExitKind::Own),
                 &all_ok,
                 &cc(0, 3, 0, 2, 0, 1)
@@ -821,6 +868,7 @@ mod decide_tests {
                 false,
                 false,
                 true,
+                false,
                 None,
                 &all_ok,
                 &cc(0, 0, 0, 0, 0, 0)
@@ -839,6 +887,7 @@ mod decide_tests {
                 true,
                 true,
                 false,
+                false,
                 Some(ExitKind::OwnUdp),
                 &own_ok,
                 &cc(0, 2, 2, 0, 0, 0)
@@ -850,6 +899,7 @@ mod decide_tests {
                 ExitSetting::OwnUdp,
                 true,
                 true,
+                false,
                 false,
                 Some(ExitKind::Own),
                 &all_ok,
@@ -863,6 +913,7 @@ mod decide_tests {
                 true,
                 false,
                 true,
+                false,
                 Some(ExitKind::Proxy),
                 &own_ok,
                 &cc(0, 1, 0, 0, 2, 0)
@@ -875,6 +926,7 @@ mod decide_tests {
                 true,
                 true,
                 true,
+                false,
                 Some(ExitKind::Own),
                 &all_ok,
                 &cc(0, 2, 0, 2, 0, 2)

@@ -47,7 +47,7 @@ impl RedactSecrets {
             exact.insert(clash_secret.to_string());
         }
 
-        if let Some(own) = &servers.own {
+        for own in servers.own.iter().chain(&servers.fallback) {
             let link = own.link.trim();
             if !link.is_empty() {
                 exact.insert(link.to_string());
@@ -1054,11 +1054,17 @@ pub fn build_report(shared: &Shared) -> String {
     let servers = shared.servers.lock().unwrap().clone();
     let secrets = RedactSecrets::from_runtime(&servers, &shared.secret);
 
-    let ports = check_ports(
+    let mut ports = check_ports(
         settings.main_port,
         settings.antigravity_port,
         shared.proxy_check_port.load(Ordering::SeqCst),
     );
+    if snap.fallback_name.is_some() {
+        let port = ExitKind::Fallback.check_port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let open = TcpStream::connect_timeout(&addr, PORT_TIMEOUT).is_ok();
+        ports.push(PortStatus { label: "Проверка резерва (fallback)", port, open });
+    }
     let stderr_errs = collect_singbox_stderr_errors(&shared.paths.sing_box_stderr_log());
     let log_errs = collect_singbox_log_errors(&shared.paths.sing_box_log());
 
@@ -1081,6 +1087,7 @@ pub fn build_report(shared: &Shared) -> String {
     let current_exit = match snap.current {
         Some(ExitKind::Own) => "TCP (own)",
         Some(ExitKind::OwnUdp) => "UDP (own-udp)",
+        Some(ExitKind::Fallback) => "Резерв (fallback)",
         Some(ExitKind::Proxy) => "Прокси (proxy)",
         None => "не выбран",
     };
@@ -1157,6 +1164,9 @@ pub fn build_report(shared: &Shared) -> String {
             "Проверка UDP: {}\n",
             format_check_summary(snap.own_udp_check)
         ));
+    }
+    if snap.fallback_name.is_some() {
+        out.push_str(&format!("Проверка резерва: {}\n", format_check_summary(snap.fallback_check)));
     }
     if servers.proxy.is_some() {
         out.push_str(&format!(
@@ -1277,6 +1287,7 @@ mod tests {
                 name: "Server".into(),
             }),
             proxy: None,
+            fallback: None,
         };
         let secrets = RedactSecrets::from_runtime(&servers, "clashApiSecret999");
 
@@ -1426,6 +1437,7 @@ mod tests {
             }),
             own_udp: None,
             proxy: None,
+            fallback: None,
         };
 
         let mut snap = Snapshot::new(

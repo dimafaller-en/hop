@@ -49,7 +49,8 @@ impl HopProfile {
             version: PROFILE_VERSION,
             exported_at: Some(Local::now().to_rfc3339()),
             settings,
-            servers,
+            // Резерв привязан к этому устройству и не виден в форме экспорта.
+            servers: servers.map(|s| Servers { fallback: None, ..s }),
         }
     }
 
@@ -87,6 +88,7 @@ impl HopProfile {
             .context("Некорректные исключения рекламы в профиле")?;
 
         if let Some(ref mut srvs) = profile.servers {
+            srvs.fallback = None;
             if let Some(ref mut own) = srvs.own {
                 let link = own.link.trim();
                 if link.is_empty() {
@@ -203,11 +205,27 @@ mod tests {
                 link: "vless://11111111-2222-3333-4444-555555555555@tcp.example.com:443?type=tcp&security=reality&pbk=pubkey123&sni=www.microsoft.com".into(),
                 name: "TCP".into(),
             }),
+            fallback: None,
             proxy: Some(OwnServer {
                 link: "http://127.0.0.1:7890".into(),
                 name: "Clash".into(),
             }),
         }
+    }
+
+    #[test]
+    fn local_fallback_stays_out_of_portable_profiles() {
+        let mut servers = sample_servers();
+        servers.fallback = Some(OwnServer {
+            link: "trojan://private-fallback@backup.example:443".into(),
+            name: "Local only".into(),
+        });
+        let json = HopProfile::new(sample_settings(), Some(servers)).to_json_pretty().unwrap();
+        assert!(!json.contains("fallback"));
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value["servers"]["fallback"] = value["servers"]["own"].clone();
+        let parsed = HopProfile::from_json_str(&value.to_string()).unwrap();
+        assert!(parsed.servers.unwrap().fallback.is_none());
     }
 
     #[test]

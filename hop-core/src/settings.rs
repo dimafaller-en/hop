@@ -179,6 +179,9 @@ pub struct Servers {
     /// Внешний прокси (HTTP / HTTPS / SOCKS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<OwnServer>,
+    /// Локальный резерв для «Авто». Используется только вместе с основными серверами.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<OwnServer>,
 }
 
 impl Servers {
@@ -487,6 +490,7 @@ mod tests {
         let with_proxy = Servers {
             own: None,
             own_udp: None,
+            fallback: None,
             proxy: Some(OwnServer {
                 link: "http://127.0.0.1:7890".into(),
                 name: "Clash".into(),

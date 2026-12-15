@@ -178,6 +178,14 @@ pub(crate) fn parse_stored(servers: &Servers) -> Option<TcpLink> {
     })
 }
 
+pub(crate) fn parse_fallback(servers: &Servers) -> Option<TcpLink> {
+    let entry = servers.fallback.as_ref()?;
+    if servers.own.is_none() && servers.own_udp.is_none() {
+        return None;
+    }
+    TcpLink::parse(&entry.link).map_err(|_| log("неверная ссылка резервного сервера")).ok()
+}
+
 pub(crate) fn parse_stored_udp(servers: &Servers) -> Option<Hy2Link> {
     servers.own_udp.as_ref().and_then(|s| match hy2::parse(&s.link) {
         Ok(l) => Some(l),
@@ -278,6 +286,7 @@ pub(crate) fn apply_config_locked(shared: &Shared) -> Result<()> {
         &Options {
             own: own.as_ref(),
             own_udp: udp.as_ref(),
+            fallback: parse_fallback(&servers).as_ref(),
             proxy: proxy.as_ref(),
             proxy_check_port: Some(proxy_chk_port),
             default_exit: snap.current,
@@ -326,6 +335,7 @@ impl Core {
         let servers = Servers::load(&paths.servers());
         let own = parse_stored(&servers);
         let own_name = own.as_ref().map(|l| stored_name(&servers.own, l.display_name()));
+        let fallback = parse_fallback(&servers);
         let own_udp = parse_stored_udp(&servers);
         let own_udp_name = own_udp
             .as_ref()
@@ -352,7 +362,10 @@ impl Core {
             )
             .with_proxy_name(proxy_name),
         ));
-        state.update(|s| s.current = default_exit);
+        state.update(|s| {
+            s.current = default_exit;
+            s.fallback_name = fallback.as_ref().map(|l| stored_name(&servers.fallback, l.display_name()));
+        });
 
         let (iface, net_sig) = if has_any {
             let (i, sig) = platform.network_snapshot();
@@ -394,6 +407,7 @@ impl Core {
                 &Options {
                     own: own.as_ref(),
                     own_udp: own_udp.as_ref(),
+                    fallback: fallback.as_ref(),
                     proxy: proxy.as_ref(),
                     proxy_check_port: Some(proxy_chk_port),
                     default_exit,
@@ -582,7 +596,8 @@ impl Core {
             (st.main_port, st.exit)
         };
 
-        let new_servers = Servers {
+        let mut new_servers = Servers {
+            fallback: None,
             own: own_parsed.as_ref().map(|p| {
                 let name = old_servers
                     .own
@@ -613,6 +628,10 @@ impl Core {
             }),
         };
 
+        if old_servers.own == new_servers.own && old_servers.own_udp == new_servers.own_udp {
+            new_servers.fallback = old_servers.fallback.clone();
+        }
+        let fallback = parse_fallback(&new_servers);
         let next_exit = match cur_exit {
             ExitSetting::Own if own_parsed.is_none() => ExitSetting::Auto,
             ExitSetting::OwnUdp if udp_parsed.is_none() => ExitSetting::Auto,
@@ -678,6 +697,8 @@ impl Core {
                 s.targets = input.check_targets;
                 s.own_name = None;
                 s.own_udp_name = None;
+                s.fallback_name = None;
+                s.fallback_check = None;
                 s.proxy_name = None;
                 s.own_check = None;
                 s.own_udp_check = None;
@@ -714,6 +735,7 @@ impl Core {
             &Options {
                 own: own_parsed.as_ref(),
                 own_udp: udp_parsed.as_ref(),
+                fallback: fallback.as_ref(),
                 proxy: proxy_parsed.as_ref(),
                 proxy_check_port: Some(proxy_chk_port),
                 default_exit,
@@ -806,6 +828,9 @@ impl Core {
             s.targets = input.check_targets;
             s.own_name = own_name;
             s.own_udp_name = udp_name;
+            s.fallback_name = fallback.as_ref()
+                .map(|l| stored_name(&new_servers.fallback, l.display_name()));
+            s.fallback_check = None;
             s.proxy_name = proxy_name;
             s.own_check = None;
             s.own_udp_check = None;
@@ -982,6 +1007,7 @@ impl Core {
             pac::PORT_PAC,
             ExitKind::Own.check_port(),
             ExitKind::OwnUdp.check_port(),
+            ExitKind::Fallback.check_port(),
             ExitKind::Proxy.check_port(),
             proxy_chk,
         ];
@@ -1381,6 +1407,7 @@ mod tests {
             }),
             own_udp: None,
             proxy: None,
+            fallback: None,
         };
         servers.save(&paths.servers()).unwrap();
 

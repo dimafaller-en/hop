@@ -67,6 +67,7 @@ impl From<UserConfigDto> for UserConfig {
 pub enum ExitKindDto {
     Own,
     OwnUdp,
+    Fallback,
     Proxy,
 }
 
@@ -75,6 +76,7 @@ impl From<ExitKind> for ExitKindDto {
         match k {
             ExitKind::Own => Self::Own,
             ExitKind::OwnUdp => Self::OwnUdp,
+            ExitKind::Fallback => Self::Fallback,
             ExitKind::Proxy => Self::Proxy,
         }
     }
@@ -85,6 +87,7 @@ impl From<ExitKindDto> for ExitKind {
         match k {
             ExitKindDto::Own => Self::Own,
             ExitKindDto::OwnUdp => Self::OwnUdp,
+            ExitKindDto::Fallback => Self::Fallback,
             ExitKindDto::Proxy => Self::Proxy,
         }
     }
@@ -181,10 +184,14 @@ pub struct SnapshotDto {
     pub targets: CheckTargets,
     pub own_name: Option<String>,
     pub own_udp_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_name: Option<String>,
     pub proxy_name: Option<String>,
     pub current: Option<ExitKindDto>,
     pub own_check: Option<ExitCheckDto>,
     pub own_udp_check: Option<ExitCheckDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_check: Option<ExitCheckDto>,
     pub proxy_check: Option<ExitCheckDto>,
     pub checked_at_hm: Option<String>,
     pub config_error: Option<String>,
@@ -199,10 +206,12 @@ impl From<&Snapshot> for SnapshotDto {
             targets: s.targets,
             own_name: s.own_name.clone(),
             own_udp_name: s.own_udp_name.clone(),
+            fallback_name: s.fallback_name.clone(),
             proxy_name: s.proxy_name.clone(),
             current: s.current.map(Into::into),
             own_check: s.own_check.map(Into::into),
             own_udp_check: s.own_udp_check.map(Into::into),
+            fallback_check: s.fallback_check.map(Into::into),
             proxy_check: s.proxy_check.map(Into::into),
             checked_at_hm: s.checked_at.map(|dt| dt.format("%H:%M").to_string()),
             config_error: s.config_error.clone(),
@@ -379,6 +388,7 @@ mod tests {
                 targets: CheckTargets::default(),
                 own_name: Some("tcp.example:443".into()),
                 own_udp_name: Some("udp.example:443".into()),
+                fallback_name: None,
                 proxy_name: None,
                 current: Some(ExitKindDto::OwnUdp),
                 own_check: None,
@@ -396,6 +406,7 @@ mod tests {
                         latency_ms: Some(210),
                     }),
                 }),
+                fallback_check: None,
                 proxy_check: None,
                 checked_at_hm: Some("23:45".into()),
                 config_error: None,
@@ -426,6 +437,25 @@ mod tests {
             service_mode: "systemd".into(),
             service_enabled: true,
         }
+    }
+
+    #[test]
+    fn carries_fallback_exit_and_its_check_over_ipc() {
+        let mut state = sample_state();
+        state.snapshot.current = Some(ExitKind::Fallback.into());
+        state.snapshot.fallback_name = Some("backup.example:443".into());
+        state.snapshot.fallback_check = state.snapshot.own_udp_check;
+
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["current"], "fallback");
+        assert_eq!(json["fallback_name"], "backup.example:443");
+        assert_eq!(json["fallback_check"]["anthropic"]["latency_ms"], 120);
+        let decoded: DaemonState = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, state);
+        assert_eq!(
+            decoded.snapshot.current.map(ExitKind::from),
+            Some(ExitKind::Fallback)
+        );
     }
 
     #[test]

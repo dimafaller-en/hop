@@ -506,12 +506,14 @@ pub fn build_status_report(
         let cur_check: Option<ExitCheckDto> = match snap.current {
             Some(ExitKindDto::Own) => snap.own_check,
             Some(ExitKindDto::OwnUdp) => snap.own_udp_check,
+            Some(ExitKindDto::Fallback) => snap.fallback_check,
             Some(ExitKindDto::Proxy) => snap.proxy_check,
             None => None,
         };
         let exit_name = match snap.current {
             Some(ExitKindDto::OwnUdp) => snap.own_udp_name.clone(),
             Some(ExitKindDto::Own) => snap.own_name.clone(),
+            Some(ExitKindDto::Fallback) => snap.fallback_name.clone(),
             Some(ExitKindDto::Proxy) => snap.proxy_name.clone(),
             None => None,
         };
@@ -625,6 +627,8 @@ pub fn format_status_human(r: &StatusReport) -> String {
     let exit_str = match (r.current, r.exit_name.as_deref()) {
         (Some(ExitKindDto::OwnUdp), Some(n)) => format!("UDP · {n}"),
         (Some(ExitKindDto::Own), Some(n)) => format!("TCP · {n}"),
+        (Some(ExitKindDto::Fallback), Some(n)) => format!("Резервный TCP · {n}"),
+        (Some(ExitKindDto::Fallback), None) => "Резервный TCP".to_string(),
         (Some(ExitKindDto::Proxy), Some(n)) => format!("Прокси · {n}"),
         (Some(k), None) => format!("{k:?}"),
         (None, _) => "не выбран".to_string(),
@@ -778,6 +782,7 @@ mod linux_exec {
         ExitSetting, OwnServer, Servers, Settings, parse_custom_domains, validate_ports,
     };
     use hop_core::singbox_config::{self, Options};
+    use hop_core::state::ExitKind;
     use hop_core::trojan::TcpLink;
 
     use super::{
@@ -867,6 +872,16 @@ mod linux_exec {
         let mut buf = String::new();
         reader.read_line(&mut buf)?;
         Ok(buf.trim().to_string())
+    }
+
+    fn retain_local_fallback(servers: &mut Servers, previous: Servers) {
+        if servers.own.as_ref().map(|s| s.link.trim())
+            == previous.own.as_ref().map(|s| s.link.trim())
+            && servers.own_udp.as_ref().map(|s| s.link.trim())
+                == previous.own_udp.as_ref().map(|s| s.link.trim())
+        {
+            servers.fallback = previous.fallback;
+        }
     }
 
     fn cmd_setup(mut args: SetupArgs) -> Result<()> {
@@ -963,7 +978,7 @@ mod linux_exec {
                 other => bail!("неожиданный ответ демона: {other:?}"),
             }
         } else {
-            let new_servers = Servers {
+            let mut new_servers = Servers {
                 own: tcp_parsed.as_ref().map(|p| OwnServer {
                     link: tcp_raw.clone(),
                     name: p.display_name(),
@@ -972,11 +987,17 @@ mod linux_exec {
                     link: udp_raw.clone(),
                     name: p.display_name(),
                 }),
+                fallback: None,
                 proxy: proxy_parsed.as_ref().map(|p| OwnServer {
                     link: p.normalized_link(),
                     name: p.display_name(),
                 }),
             };
+            retain_local_fallback(&mut new_servers, Servers::load(&core_paths.servers()));
+            let fallback_parsed = new_servers
+                .fallback
+                .as_ref()
+                .and_then(|s| TcpLink::parse(&s.link).ok());
 
             let mut settings = existing_settings;
             settings.main_port = args.main_port;
@@ -1000,19 +1021,22 @@ mod linux_exec {
                 let effective_domains = settings.effective_domains();
                 let iface = crate::netif::physical_default_interface();
                 let default_exit = if udp_parsed.is_some() {
-                    hop_core::state::ExitKind::OwnUdp
+                    Some(ExitKind::OwnUdp)
                 } else if tcp_parsed.is_some() {
-                    hop_core::state::ExitKind::Own
+                    Some(ExitKind::Own)
+                } else if proxy_parsed.is_some() {
+                    Some(ExitKind::Proxy)
                 } else {
-                    hop_core::state::ExitKind::Proxy
+                    fallback_parsed.as_ref().map(|_| ExitKind::Fallback)
                 };
                 let cfg = singbox_config::build_for_paths(
                     &Options {
                         own: tcp_parsed.as_ref(),
                         own_udp: udp_parsed.as_ref(),
+                        fallback: fallback_parsed.as_ref(),
                         proxy: proxy_parsed.as_ref(),
                         proxy_check_port: None,
-                        default_exit: Some(default_exit),
+                        default_exit,
                         secret: "hop-setup-check",
                         bind_interface: iface.as_deref(),
                         main_port: settings.main_port,
@@ -1188,6 +1212,11 @@ mod linux_exec {
         for p in ports {
             let st = if p.open { "слушает" } else { "закрыт" };
             out.push_str(&format!("{}: {} — {st}\n", p.label, p.port));
+        }
+        if servers.fallback.is_some() {
+            let port = ExitKind::Fallback.check_port();
+            let st = if port_is_listening(port) { "слушает" } else { "закрыт" };
+            out.push_str(&format!("Проверка резервного TCP: {port} — {st}\n"));
         }
         out.push_str("\n--- Последние ошибки sing-box ---\n");
         if stderr_errs.is_empty() && log_errs.is_empty() {
@@ -1471,9 +1500,14 @@ mod linux_exec {
 
         let mut st = Settings::load(&core_paths.settings());
         let servers_imported = profile.servers.is_some();
+        let previous = Servers::load(&core_paths.servers());
         let servers = match profile.servers {
-            Some(s) => s,
-            None => Servers::load(&core_paths.servers()),
+            Some(mut s) => {
+                s.fallback = None;
+                retain_local_fallback(&mut s, previous);
+                s
+            }
+            None => previous,
         };
 
         let own_parsed = servers
@@ -1486,6 +1520,10 @@ mod linux_exec {
             .as_ref()
             .map(|s| hy2::parse(&s.link))
             .transpose()?;
+        let fallback_parsed = servers
+            .fallback
+            .as_ref()
+            .and_then(|s| TcpLink::parse(&s.link).ok());
         let proxy_parsed = servers
             .proxy
             .as_ref()
@@ -1533,24 +1571,22 @@ mod linux_exec {
                 let effective_domains = st.effective_domains();
                 let iface = crate::netif::physical_default_interface();
                 let default_exit = match st.exit {
-                    ExitSetting::Own if own_parsed.is_some() => hop_core::state::ExitKind::Own,
-                    ExitSetting::OwnUdp if udp_parsed.is_some() => {
-                        hop_core::state::ExitKind::OwnUdp
-                    }
-                    ExitSetting::Proxy if proxy_parsed.is_some() => {
-                        hop_core::state::ExitKind::Proxy
-                    }
-                    _ if udp_parsed.is_some() => hop_core::state::ExitKind::OwnUdp,
-                    _ if own_parsed.is_some() => hop_core::state::ExitKind::Own,
-                    _ => hop_core::state::ExitKind::Proxy,
+                    ExitSetting::Own if own_parsed.is_some() => Some(ExitKind::Own),
+                    ExitSetting::OwnUdp if udp_parsed.is_some() => Some(ExitKind::OwnUdp),
+                    ExitSetting::Proxy if proxy_parsed.is_some() => Some(ExitKind::Proxy),
+                    _ if udp_parsed.is_some() => Some(ExitKind::OwnUdp),
+                    _ if own_parsed.is_some() => Some(ExitKind::Own),
+                    _ if proxy_parsed.is_some() => Some(ExitKind::Proxy),
+                    _ => fallback_parsed.as_ref().map(|_| ExitKind::Fallback),
                 };
                 let cfg = singbox_config::build_for_paths(
                     &Options {
                         own: own_parsed.as_ref(),
                         own_udp: udp_parsed.as_ref(),
+                        fallback: fallback_parsed.as_ref(),
                         proxy: proxy_parsed.as_ref(),
                         proxy_check_port: None,
-                        default_exit: Some(default_exit),
+                        default_exit,
                         secret: "hop-import-check",
                         bind_interface: iface.as_deref(),
                         main_port: st.main_port,
@@ -1830,6 +1866,7 @@ mod tests {
                 targets: CheckTargets::default(),
                 own_name: None,
                 own_udp_name: Some("de-udp".into()),
+                fallback_name: None,
                 proxy_name: None,
                 current: Some(ExitKindDto::OwnUdp),
                 own_check: None,
@@ -1844,6 +1881,7 @@ mod tests {
                     }),
                     antigravity: None,
                 }),
+                fallback_check: None,
                 proxy_check: None,
                 checked_at_hm: Some("10:20".into()),
                 config_error: None,

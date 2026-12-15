@@ -257,6 +257,7 @@ pub struct Options<'a> {
     pub own: Option<&'a TcpLink>,
     /// UDP-сервер: Hysteria2.
     pub own_udp: Option<&'a Hy2Link>,
+    pub fallback: Option<&'a TcpLink>,
     /// Внешний прокси (HTTP / HTTPS / SOCKS).
     pub proxy: Option<&'a ProxyLink>,
     /// Порт проверки внешнего прокси (None -> ExitKind::Proxy.check_port()).
@@ -357,9 +358,14 @@ pub fn build(o: &Options) -> Value {
         rules.push(json!({ "inbound": "dns-in", "action": "hijack-dns" }));
     }
 
-    if let Some(own) = o.own {
-        inbounds.push(mixed("chk-own", ExitKind::Own.check_port()));
+    for (link, kind, inbound) in [
+        (o.own, ExitKind::Own, "chk-own"),
+        (o.fallback, ExitKind::Fallback, "chk-fallback"),
+    ] {
+        let Some(own) = link else { continue };
+        inbounds.push(mixed(inbound, kind.check_port()));
         let mut ob = own.to_outbound();
+        ob["tag"] = json!(kind.tag());
         if let Some(name) = o.bind_interface.filter(|_| !via_tailscale(own.host())) {
             ob["bind_interface"] = json!(name);
         }
@@ -367,8 +373,8 @@ pub fn build(o: &Options) -> Value {
             ob["domain_resolver"] = json!("ts-dns");
         }
         outbounds.push(ob);
-        group.push(ExitKind::Own.tag());
-        rules.push(json!({ "inbound": "chk-own", "outbound": ExitKind::Own.tag() }));
+        group.push(kind.tag());
+        rules.push(json!({ "inbound": inbound, "outbound": kind.tag() }));
     }
     if let Some(udp) = o.own_udp {
         inbounds.push(mixed("chk-own-udp", ExitKind::OwnUdp.check_port()));
@@ -406,6 +412,7 @@ pub fn build(o: &Options) -> Value {
     }
 
     let default_tag = match o.default_exit {
+        Some(ExitKind::Fallback) if o.fallback.is_some() => ExitKind::Fallback.tag(),
         Some(ExitKind::Own) if o.own.is_some() => ExitKind::Own.tag(),
         Some(ExitKind::OwnUdp) if o.own_udp.is_some() => ExitKind::OwnUdp.tag(),
         Some(ExitKind::Proxy) if o.proxy.is_some() => ExitKind::Proxy.tag(),
@@ -479,6 +486,7 @@ pub fn build(o: &Options) -> Value {
             .own
             .map(|l| l.host())
             .into_iter()
+            .chain(o.fallback.map(|f| f.host()))
             .chain(o.own_udp.map(|u| u.host.as_str()))
             .chain(o.proxy.map(|p| p.host.as_str()))
             .filter(|h| h.ends_with(".ts.net"))
@@ -629,6 +637,16 @@ pub fn random_secret() -> String {
 /// Построить конфиг и подставить путь к журналу `paths.sing_box_log()`,
 /// если `logs_dir` отличается от стандартного `<data_dir>/logs`.
 pub fn build_for_paths(o: &Options, paths: &CorePaths) -> Result<Value> {
+    if o.fallback.is_some() && [o.main_port, o.antigravity_port, o.proxy_check_port.unwrap_or(1412)]
+        .contains(&ExitKind::Fallback.check_port())
+    {
+        anyhow::bail!("Порт 1415 нужен для проверки резервного сервера");
+    }
+    if o.fallback.is_some() && o.proxy.is_some_and(|p| {
+        p.conflicts_with_hop_ports(o.main_port, o.antigravity_port, &[ExitKind::Fallback.check_port()])
+    }) {
+        bail!("Адрес прокси совпадает со служебным портом Hop");
+    }
     let mut cfg = build(o);
     if paths.logs_dir != paths.data_dir.join("logs") {
         let log_path = std::path::absolute(paths.sing_box_log())?;
@@ -710,6 +728,7 @@ mod tests {
         Options {
             own: None,
             own_udp: None,
+            fallback: None,
             proxy: None,
             proxy_check_port: None,
             default_exit: None,
@@ -725,6 +744,33 @@ mod tests {
             dns_server: None,
             dns_bootstrap: None,
         }
+    }
+
+    #[test]
+    fn fallback_is_a_separate_tunnel_for_every_selector() {
+        let l = link();
+        let mut opts = Options {
+            own: Some(&l),
+            fallback: Some(&l),
+            default_exit: Some(ExitKind::Fallback),
+            bind_interface: Some("Wi-Fi"),
+            ..base_opts()
+        };
+        let c = build(&opts);
+        let ob = find(&c, "outbounds", "fallback").unwrap();
+        assert_eq!(ob["bind_interface"], "Wi-Fi");
+        assert_eq!(ob["server"], l.host());
+        assert_eq!(find(&c, "inbounds", "chk-fallback").unwrap()["listen_port"], 1415);
+        assert!(c["route"]["rules"].as_array().unwrap().iter().any(|r|
+            r["inbound"] == "chk-fallback" && r["outbound"] == "fallback"
+        ));
+        for name in SELECTORS {
+            let sel = find(&c, "outbounds", name).unwrap();
+            assert_eq!(sel["default"], "fallback");
+            assert_eq!(sel["outbounds"], json!(["own", "fallback"]));
+        }
+        opts.main_port = 1415;
+        assert!(build_for_paths(&opts, &CorePaths::from_home("test")).is_err());
     }
 
     #[test]

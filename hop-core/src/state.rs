@@ -12,6 +12,7 @@ use crate::updater::UpdateInfo;
 pub enum ExitKind {
     Own,
     OwnUdp,
+    Fallback,
     Proxy,
 }
 
@@ -21,6 +22,7 @@ impl ExitKind {
         match self {
             ExitKind::Own => "own",
             ExitKind::OwnUdp => "own-udp",
+            ExitKind::Fallback => "fallback",
             ExitKind::Proxy => "proxy",
         }
     }
@@ -29,6 +31,7 @@ impl ExitKind {
         match self {
             ExitKind::Own => 1411,
             ExitKind::OwnUdp => 1413,
+            ExitKind::Fallback => 1415,
             ExitKind::Proxy => 1412,
         }
     }
@@ -106,7 +109,8 @@ pub struct Snapshot {
     pub own_name: Option<String>,
     /// Имя UDP-сервера (Hysteria2), если задан.
     pub own_udp_name: Option<String>,
-    /// Имя внешнего прокси (HTTP/HTTPS/SOCKS), если задан.
+    pub fallback_name: Option<String>,
+    pub fallback_check: Option<ExitCheck>,
     pub proxy_name: Option<String>,
     /// Выход, на который сейчас выставлены селекторы.
     pub current: Option<ExitKind>,
@@ -133,6 +137,8 @@ impl Snapshot {
             targets,
             own_name,
             own_udp_name,
+            fallback_name: None,
+            fallback_check: None,
             proxy_name: None,
             current: None,
             own_check: None,
@@ -169,6 +175,7 @@ impl Snapshot {
         match k {
             ExitKind::Own => self.own_check,
             ExitKind::OwnUdp => self.own_udp_check,
+            ExitKind::Fallback => self.fallback_check,
             ExitKind::Proxy => self.proxy_check,
         }
     }

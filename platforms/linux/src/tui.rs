@@ -2318,7 +2318,10 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 fn has_any_server(snap: &SnapshotDto) -> bool {
-    snap.own_name.is_some() || snap.own_udp_name.is_some() || snap.proxy_name.is_some()
+    snap.own_name.is_some()
+        || snap.own_udp_name.is_some()
+        || snap.fallback_name.is_some()
+        || snap.proxy_name.is_some()
 }
 
 pub fn snapshot_level(dto: &SnapshotDto) -> Level {
@@ -2329,11 +2332,13 @@ pub fn snapshot_level(dto: &SnapshotDto) -> Level {
         dto.own_udp_name.clone(),
     )
     .with_proxy_name(dto.proxy_name.clone());
+    snap.fallback_name = dto.fallback_name.clone();
     snap.singbox.ready = dto.singbox.ready;
     snap.singbox.error = dto.singbox.error.clone();
     snap.current = dto.current.map(Into::into);
     snap.own_check = dto.own_check.map(dto_to_check);
     snap.own_udp_check = dto.own_udp_check.map(dto_to_check);
+    snap.fallback_check = dto.fallback_check.map(dto_to_check);
     snap.proxy_check = dto.proxy_check.map(dto_to_check);
     snap.config_error = dto.config_error.clone();
     snap.level()
@@ -2372,6 +2377,10 @@ fn active_exit_label(snap: &SnapshotDto) -> String {
             Some(n) => format!("TCP · {n}"),
             None => "TCP".to_string(),
         },
+        Some(ExitKindDto::Fallback) => match &snap.fallback_name {
+            Some(n) => format!("Резервный TCP · {n}"),
+            None => "Резервный TCP".to_string(),
+        },
         Some(ExitKindDto::Proxy) => match &snap.proxy_name {
             Some(n) => format!("Прокси · {n}"),
             None => "Прокси".to_string(),
@@ -2402,6 +2411,7 @@ fn enabled_services_list(snap: &SnapshotDto) -> Vec<(&'static str, Option<ProbeR
     let check = match snap.current {
         Some(ExitKindDto::Own) => snap.own_check,
         Some(ExitKindDto::OwnUdp) => snap.own_udp_check,
+        Some(ExitKindDto::Fallback) => snap.fallback_check,
         Some(ExitKindDto::Proxy) => snap.proxy_check,
         None => None,
     };
@@ -2450,6 +2460,7 @@ fn format_notice(n: &NoticeDto, snap: &SnapshotDto) -> (String, bool) {
             let name = match k {
                 ExitKindDto::OwnUdp => snap.own_udp_name.as_deref().unwrap_or("UDP"),
                 ExitKindDto::Own => snap.own_name.as_deref().unwrap_or("TCP"),
+                ExitKindDto::Fallback => snap.fallback_name.as_deref().unwrap_or("Резервный TCP"),
                 ExitKindDto::Proxy => snap.proxy_name.as_deref().unwrap_or("Прокси"),
             };
             (format!("Выход переключён: {name}"), false)
@@ -3075,6 +3086,7 @@ mod tests {
                 targets: CheckTargets::default(),
                 own_name: Some("tcp.example:443".into()),
                 own_udp_name: Some("udp.example:443".into()),
+                fallback_name: None,
                 proxy_name: None,
                 current: Some(ExitKindDto::OwnUdp),
                 own_check: None,
@@ -3092,6 +3104,7 @@ mod tests {
                         latency_ms: Some(200),
                     }),
                 }),
+                fallback_check: None,
                 proxy_check: None,
                 checked_at_hm: Some("12:34".into()),
                 config_error: None,
