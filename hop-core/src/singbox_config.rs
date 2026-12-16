@@ -343,6 +343,31 @@ fn google_ad_filters(google: Value, allow: &[String]) -> Vec<Value> {
     filters
 }
 
+/// Отдельный временный HTTP-вход, без селекторов, DNS клиента и прямого выхода.
+/// Имя цели передаётся серверу. Даже для соединения с самим сервером DNS не нужен.
+pub fn strict_fallback(link: &TcpLink, port: u16, interface: Option<&str>) -> Result<Value> {
+    let ip = link.host().parse::<std::net::IpAddr>().ok();
+    let mut upstream = link.to_outbound();
+    if !matches!(ip, Some(ip) if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+        || via_tailscale(link.host())
+        || upstream["tls"]["enabled"] != true
+        || upstream["tls"]["insecure"] == true
+        || port < 1024
+    {
+        bail!("для строгого маршрута нужны IP сервера, проверяемый TLS и свободный порт");
+    }
+    upstream["tag"] = json!("ag-pinned");
+    if let Some(name) = interface {
+        upstream["bind_interface"] = json!(name);
+    }
+    Ok(json!({
+        "log": {"disabled": true},
+        "inbounds": [{"type":"http","tag":"ag-only","listen":"127.0.0.1","listen_port":port}],
+        "outbounds": [upstream],
+        "route": {"final":"ag-pinned"}
+    }))
+}
+
 pub fn build(o: &Options) -> Value {
     let mut inbounds = vec![
         mixed("main", o.main_port),
@@ -462,6 +487,17 @@ pub fn build(o: &Options) -> Value {
             "outbound": "antigravity",
         }));
     }
+    // CONNECT по публичному IP без SNI тоже идёт через выход Antigravity.
+    // Для LAN и запросов по сторонним именам сохраняем обычный маршрут.
+    rules.push(json!({
+        "type":"logical", "mode":"and",
+        "rules":[
+            {"inbound":"antigravity-client"},
+            {"ip_cidr":["0.0.0.0/0","::/0"]},
+            {"ip_is_private":true,"invert":true}
+        ],
+        "outbound":"antigravity"
+    }));
     rules.push(json!({ "inbound": "antigravity-client", "outbound": "direct" }));
     rules.push(json!({ "domain_suffix": ANTHROPIC, "outbound": "claude" }));
     rules.push(json!({ "domain_suffix": OPENAI, "outbound": "codex" }));
@@ -774,6 +810,26 @@ mod tests {
     }
 
     #[test]
+    fn strict_route_has_one_exit_and_no_local_resolution() {
+        let link = TcpLink::parse("trojan://test@192.0.2.19:443?sni=example.org").unwrap();
+        let cfg = strict_fallback(&link, 19191, Some("Ethernet")).unwrap();
+        assert_eq!(cfg["route"], json!({"final":"ag-pinned"}));
+        assert_eq!(cfg["inbounds"][0]["type"], "http");
+        assert_eq!(cfg["inbounds"][0]["listen"], "127.0.0.1");
+        assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 1);
+        assert_eq!(cfg["outbounds"][0]["tag"], "ag-pinned");
+        assert_eq!(cfg["outbounds"][0]["bind_interface"], "Ethernet");
+        assert!(cfg.get("dns").is_none());
+        for uri in [
+            "trojan://test@example.org:443",
+            "trojan://test@127.0.0.1:443",
+            "trojan://test@192.0.2.19:443?insecure=1",
+        ] {
+            assert!(strict_fallback(&TcpLink::parse(uri).unwrap(), 19191, None).is_err());
+        }
+    }
+
+    #[test]
     fn without_server_falls_back_to_direct() {
         let c = build(&base_opts());
         assert_eq!(c["inbounds"].as_array().unwrap().len(), 2);
@@ -817,7 +873,7 @@ mod tests {
         // Общий вход должен маршрутизировать accounts.google.com и пр. через antigravity.
         let ag_rule = rules
             .iter()
-            .find(|r| r.get("inbound").is_none() && r["outbound"] == "antigravity")
+            .find(|r| r.get("inbound").is_none() && r["domain"].is_array() && r["outbound"] == "antigravity")
             .unwrap();
         let exact = ag_rule["domain"].as_array().unwrap();
         for host in [
@@ -943,8 +999,11 @@ mod tests {
         let google_rule = &rules[1];
         assert!(google_rule.get("inbound").is_none());
         assert_eq!(google_rule["outbound"], "antigravity");
-        assert_eq!(rules[2]["inbound"], "antigravity-client");
-        assert_eq!(rules[2]["outbound"], "direct");
+        assert_eq!(rules[2]["rules"][0]["inbound"], "antigravity-client");
+        assert_eq!(rules[2]["rules"][1]["ip_cidr"], json!(["0.0.0.0/0","::/0"]));
+        assert_eq!(rules[2]["outbound"], "antigravity");
+        assert_eq!(rules[3]["inbound"], "antigravity-client");
+        assert_eq!(rules[3]["outbound"], "direct");
         assert_eq!(c["route"]["final"], "direct");
 
         let google = google_domains();

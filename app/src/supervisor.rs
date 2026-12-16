@@ -30,12 +30,12 @@ const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const STABLE_AFTER: Duration = Duration::from_secs(120);
 
 /// Job Object с KILL_ON_JOB_CLOSE: закрылись мы — закрылся sing-box.
-struct Job(HANDLE);
+pub(crate) struct Job(HANDLE);
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
 impl Job {
-    fn new() -> Result<Job> {
+    pub(crate) fn new() -> Result<Job> {
         unsafe {
             let h = CreateJobObjectW(None, PCWSTR::null())?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -49,7 +49,7 @@ impl Job {
             Ok(Job(h))
         }
     }
-    fn assign(&self, child: &Child) -> Result<()> {
+    pub(crate) fn assign(&self, child: &Child) -> Result<()> {
         unsafe {
             AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle()))?;
         }

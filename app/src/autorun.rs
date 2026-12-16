@@ -17,6 +17,14 @@ pub fn is_enabled() -> bool {
         .is_ok()
 }
 
+pub fn points_here() -> bool {
+    let Ok(want) = exe_value() else { return false };
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(KEY, KEY_READ)
+        .and_then(|k| k.get_value::<String, _>(NAME))
+        .is_ok_and(|cur| cur == want)
+}
+
 pub fn set(on: bool) -> std::io::Result<()> {
     let key = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey_with_flags(KEY, KEY_SET_VALUE)?

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ag;
 mod autorun;
 mod clipboard;
 mod dialog;
@@ -141,9 +142,21 @@ fn apply(tray: &TrayIcon, s: &Snapshot) {
 }
 
 fn main() {
+    if let Some(result) = ag::command() {
+        if let Err(error) = result {
+            eprintln!("Hop: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let Some(_mutex) = single_instance() else {
         return;
     };
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--recover-proxy-on-boot")) {
+        if sysproxy::recover_on_boot().is_err() || !autorun::points_here() {
+            return;
+        }
+    }
     autorun::sync_path();
     let paths = Paths::resolve();
     if !paths.sing_box_exe().is_file() {

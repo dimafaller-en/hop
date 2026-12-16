@@ -88,9 +88,9 @@ fn check_exit(port: u16, targets: CheckTargets) -> ExitCheck {
 
 fn verdict_text(v: Verdict) -> String {
     match v {
-        Verdict::Allows => "пускает".into(),
-        Verdict::Blocked => "не пускает (страна)".into(),
-        Verdict::Error(c) => format!("ошибка {c}"),
+        Verdict::Allows => "HTTP отвечает".into(),
+        Verdict::Blocked => "HTTP 403".into(),
+        Verdict::Error(c) => format!("HTTP {c}"),
         Verdict::NoConnection => "нет связи".into(),
     }
 }
@@ -100,11 +100,16 @@ fn check_text(c: &ExitCheck) -> String {
     for (name, p) in [
         ("Anthropic", c.anthropic),
         ("OpenAI", c.openai),
-        ("Antigravity", c.antigravity),
     ] {
         if let Some(r) = p {
             parts.push(format!("{name}: {}", verdict_text(r.verdict)));
         }
+    }
+    if let Some(result) = c.antigravity {
+        parts.push(format!(
+            "Antigravity: {} (генерация не проверялась)",
+            verdict_text(result.verdict)
+        ));
     }
     parts.join(", ")
 }

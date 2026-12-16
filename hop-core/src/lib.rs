@@ -1,6 +1,7 @@
 //! Кросс-платформенное ядро Hop (без UI и ОС-специфики).
 
 pub mod ads;
+pub mod ag_diag;
 pub mod applog;
 pub mod checker;
 pub mod core;
