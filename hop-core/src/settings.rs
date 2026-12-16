@@ -113,6 +113,8 @@ pub struct Settings {
     pub presets: DomainPresets,
     /// Направлять все известные домены Google через Hop.
     pub proxy_all_google: bool,
+    /// Использовать MagicDNS для Antigravity через локально настроенный резервный TCP-сервер.
+    pub antigravity_magicdns: bool,
     /// Дополнительные пользовательские домены (суффиксы), направляемые через прокси.
     pub custom_domains: Vec<String>,
     /// Какие сервисы проверять для статуса выхода.
@@ -139,6 +141,7 @@ impl Default for Settings {
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             presets: DomainPresets::default(),
             proxy_all_google: false,
+            antigravity_magicdns: false,
             custom_domains: Vec::new(),
             check_targets: CheckTargets::default(),
             ads_block: false,
@@ -188,6 +191,13 @@ impl Servers {
     pub fn is_empty(&self) -> bool {
         self.own.is_none() && self.own_udp.is_none() && self.proxy.is_none()
     }
+}
+
+pub fn validate_antigravity_magicdns(enabled: bool, has_fallback: bool) -> Result<()> {
+    if enabled && !has_fallback {
+        bail!("Для режима Antigravity через MagicDNS нужен отдельный резервный TCP-сервер");
+    }
+    Ok(())
 }
 
 /// Проверка пользовательских портов на диапазон и конфликты со служебными портами Hop.
@@ -425,6 +435,7 @@ mod tests {
         assert_eq!(s.check_targets, CheckTargets::default());
         assert_eq!(s.presets, DomainPresets::default());
         assert!(!s.ads_block);
+        assert!(!s.antigravity_magicdns);
         assert_eq!(
             s.ads_allow,
             vec![

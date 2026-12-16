@@ -330,6 +330,7 @@ pub struct SettingsForm {
     pub proxy_link: TextInput,
     pub presets: DomainPresets,
     pub proxy_all_google: bool,
+    pub antigravity_magicdns: bool,
     pub custom_domains: TextInput,
     pub check_targets: CheckTargets,
     pub main_port: TextInput,
@@ -354,6 +355,7 @@ impl SettingsForm {
             proxy_link: TextInput::new(&cfg.proxy_link),
             presets: cfg.presets,
             proxy_all_google: cfg.proxy_all_google,
+            antigravity_magicdns: cfg.antigravity_magicdns,
             custom_domains: TextInput::new(cfg.custom_domains.join(", ")),
             check_targets: cfg.check_targets,
             main_port: TextInput::new(cfg.main_port.to_string()),
@@ -377,6 +379,7 @@ impl SettingsForm {
         self.proxy_link.set(&cfg.proxy_link);
         self.presets = cfg.presets;
         self.proxy_all_google = cfg.proxy_all_google;
+        self.antigravity_magicdns = cfg.antigravity_magicdns;
         self.custom_domains.set(cfg.custom_domains.join(", "));
         self.check_targets = cfg.check_targets;
         self.main_port.set(cfg.main_port.to_string());
@@ -443,6 +446,7 @@ impl SettingsForm {
             proxy_link: self.proxy_link.value.trim().to_string(),
             presets: self.presets,
             proxy_all_google: self.proxy_all_google,
+            antigravity_magicdns: self.antigravity_magicdns,
             custom_domains,
             ads_allow: self.ads_allow.clone(),
             check_targets: self.check_targets,
@@ -3115,6 +3119,7 @@ mod tests {
                 udp_link: "hysteria2://pass@udp.example:443?sni=udp.example".into(),
                 proxy_link: String::new(),
                 proxy_all_google: false,
+                antigravity_magicdns: false,
                 presets: DomainPresets {
                     gemini: true,
                     dev_ai: false,
@@ -3217,7 +3222,9 @@ mod tests {
 
     #[test]
     fn settings_form_editing_presets_detect_and_validation() {
-        let mut app = App::new(sample_state(), false, SysproxyDisplay::Applied, true, true);
+        let mut state = sample_state();
+        state.config.antigravity_magicdns = true;
+        let mut app = App::new(state, false, SysproxyDisplay::Applied, true, true);
         let now = Instant::now();
 
         app.handle_key(key(KeyCode::Char('s')), now);
@@ -3291,6 +3298,7 @@ mod tests {
                 assert_eq!(cfg.proxy_link, "socks5://127.0.0.1:1080");
                 assert!(cfg.presets.dev_ai);
                 assert!(cfg.proxy_all_google);
+                assert!(cfg.antigravity_magicdns);
             }
             other => panic!("ожидался SaveConfig, получено {other:?}"),
         }

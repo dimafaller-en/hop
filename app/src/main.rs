@@ -178,6 +178,7 @@ fn main() {
         }
     };
     let mut syswatch = Some(syswatch::SysWatch::start(core.clone()));
+    ag::monitor(Arc::downgrade(&core));
 
     let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     let proxy = event_loop.create_proxy();

@@ -18,6 +18,46 @@ use windows::Win32::Networking::WinSock::AF_INET;
 
 use crate::{netif, paths::Paths, supervisor::Job, sysproxy};
 
+/// Редкая проверка рабочего порта без входа. Обычные проверки каждого выхода
+/// специально обходят правила MagicDNS и не могут обнаружить его отказ.
+pub fn monitor(core: std::sync::Weak<hop_core::Core>) {
+    thread::spawn(move || {
+        let mut state = None;
+        let mut next = Instant::now();
+        let mut failures = 0u32;
+        loop {
+            thread::sleep(Duration::from_secs(5));
+            let Some(app) = core.upgrade() else { break };
+            let port = app.magic_probe_port().filter(|_| app.snapshot().singbox.ready);
+            if state != port {
+                state = port;
+                failures = 0;
+                next = Instant::now();
+            }
+            let Some(port) = port else { continue };
+            if Instant::now() < next { continue; }
+            drop(app);
+            let ok = hop_core::ag_diag::magic_route_reachable(port);
+            let Some(app) = core.upgrade() else { break };
+            if app.magic_probe_port() != Some(port) || !app.snapshot().singbox.ready { continue; }
+            if ok {
+                if failures >= 2 {
+                    crate::toast("Antigravity через MagicDNS снова отвечает".into());
+                }
+                failures = 0;
+            } else {
+                failures = failures.saturating_add(1);
+                if failures == 2 {
+                    let msg = "Antigravity через MagicDNS не отвечает. Проверьте резервный сервер и MagicDNS.";
+                    hop_core::applog::log(msg);
+                    crate::toast(msg.into());
+                }
+            }
+            next = Instant::now() + Duration::from_secs(if failures == 1 { 20 } else { 300 });
+        }
+    });
+}
+
 fn listeners() -> Result<Vec<MIB_TCPROW_OWNER_PID>> {
     let mut words = vec![0u32; 1024];
     for _ in 0..3 {
@@ -134,6 +174,7 @@ fn handle(action: &str, port: Option<String>) -> Result<()> {
     }
     let st = Settings::load(&Paths::resolve().to_core().settings());
     let mut report = hop_core::ag_diag::diagnose(port.unwrap_or(st.antigravity_port));
+    report["antigravity_magicdns"] = json!(st.antigravity_magicdns);
     report["windows"] = conflicts(&st).unwrap_or_else(|_| json!({"error":"unavailable"}));
     writeln!(std::io::stdout(), "{report}")?;
     Ok(())

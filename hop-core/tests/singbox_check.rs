@@ -79,23 +79,25 @@ fn generated_config_passes_singbox_check() {
     let custom = vec!["cursor.sh".to_string(), "copilot.github.com".to_string()];
 
     let cases = [
-        ("empty", None, None, None, None, &[][..], false, false),
-        ("vless-reality", Some(&own_r), None, None, Some(ExitKind::Own), &[][..], false, false),
-        ("vless-ws", Some(&own_ws), None, None, Some(ExitKind::Own), &custom[..], false, false),
-        ("vless-grpc", Some(&own_grpc), None, None, Some(ExitKind::Own), &custom[..], false, false),
-        ("trojan-ws-and-udp", Some(&own_tr), Some(&udp), None, Some(ExitKind::OwnUdp), &custom[..], false, false),
-        ("proxy-http", None, None, Some(&proxy_http), Some(ExitKind::Proxy), &custom[..], false, false),
-        ("proxy-socks5-with-own", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], false, false),
-        ("dns-in-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, true),
-        ("dns-in-no-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, false),
+        ("empty", None, None, None, None, &[][..], false, false, false),
+        ("vless-reality", Some(&own_r), None, None, Some(ExitKind::Own), &[][..], false, false, false),
+        ("vless-ws", Some(&own_ws), None, None, Some(ExitKind::Own), &custom[..], false, false, false),
+        ("vless-grpc", Some(&own_grpc), None, None, Some(ExitKind::Own), &custom[..], false, false, false),
+        ("trojan-ws-and-udp", Some(&own_tr), Some(&udp), None, Some(ExitKind::OwnUdp), &custom[..], false, false, false),
+        ("proxy-http", None, None, Some(&proxy_http), Some(ExitKind::Proxy), &custom[..], false, false, false),
+        ("proxy-socks5-with-own", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], false, false, false),
+        ("dns-in-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, true, false),
+        ("dns-in-no-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, false, false),
+        ("magicdns-with-dns-in", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, true, true),
+        ("magicdns-without-dns-in", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], false, false, true),
     ];
 
-    for (name, o, u, p, def, domains, dns_in, dns_redirect) in cases {
+    for (name, o, u, p, def, domains, dns_in, dns_redirect, antigravity_magicdns) in cases {
         let cfg = build(&Options {
             own: o,
             own_udp: u,
             proxy: p,
-            fallback: dns_redirect.then_some(&own_ws),
+            fallback: (dns_redirect || antigravity_magicdns).then_some(&own_ws),
             proxy_check_port: None,
             default_exit: def,
             secret: "abc",
@@ -103,7 +105,8 @@ fn generated_config_passes_singbox_check() {
             main_port: DEFAULT_MAIN_PORT,
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             custom_domains: domains,
-            proxy_all_google: dns_redirect,
+            proxy_all_google: dns_redirect && !antigravity_magicdns,
+            antigravity_magicdns,
             ads: None,
             dns_in,
             dns_redirect,
@@ -161,6 +164,7 @@ fn generated_config_passes_singbox_check() {
         antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
         custom_domains: &custom,
         proxy_all_google: true,
+        antigravity_magicdns: false,
         ads: Some((&srs_str, &allow)),
         dns_in: true,
         dns_redirect: true,
@@ -218,6 +222,7 @@ fn write_and_check_supports_relative_paths_and_custom_logs_dir() {
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             custom_domains: &[],
             proxy_all_google: false,
+            antigravity_magicdns: false,
             ads: None,
             dns_in: false,
             dns_redirect: false,

@@ -44,6 +44,8 @@ impl HopProfile {
         settings.custom_domains = normalize_domains(&settings.custom_domains).unwrap_or_default();
         settings.ads_allow = normalize_domains(&settings.ads_allow).unwrap_or_default();
         settings.check_targets = settings.check_targets.normalized();
+        // Режим требует резервного сервера, который хранится только на устройстве.
+        settings.antigravity_magicdns = false;
         Self {
             format: PROFILE_FORMAT.to_string(),
             version: PROFILE_VERSION,
@@ -78,6 +80,9 @@ impl HopProfile {
             );
         }
 
+        if profile.settings.antigravity_magicdns {
+            bail!("Режим Antigravity через MagicDNS включается только в локальных настройках Hop");
+        }
         validate_ports(profile.settings.main_port, profile.settings.antigravity_port)?;
         if !profile.settings.check_targets.any() {
             bail!("В профиле отключены все сервисы проверки (Anthropic, OpenAI, Antigravity)");
@@ -220,12 +225,19 @@ mod tests {
             link: "trojan://private-fallback@backup.example:443".into(),
             name: "Local only".into(),
         });
-        let json = HopProfile::new(sample_settings(), Some(servers)).to_json_pretty().unwrap();
+        let mut settings = sample_settings();
+        settings.antigravity_magicdns = true;
+        let profile = HopProfile::new(settings.clone(), Some(servers));
+        assert!(!profile.settings.antigravity_magicdns);
+        assert!(!HopProfile::new(settings, None).settings.antigravity_magicdns);
+        let json = profile.to_json_pretty().unwrap();
         assert!(!json.contains("fallback"));
         let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
         value["servers"]["fallback"] = value["servers"]["own"].clone();
         let parsed = HopProfile::from_json_str(&value.to_string()).unwrap();
         assert!(parsed.servers.unwrap().fallback.is_none());
+        value["settings"]["antigravity_magicdns"] = true.into();
+        assert!(HopProfile::from_json_str(&value.to_string()).is_err());
     }
 
     #[test]

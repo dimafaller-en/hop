@@ -20,7 +20,7 @@ use crate::profile::{HopProfile, ImportOutcome};
 use crate::proxy_link::{DetectedProxy, ProxyLink};
 use crate::settings::{
     CheckTargets, DomainPresets, ExitSetting, OwnServer, Servers, Settings,
-    ensure_private_hop_dir, normalize_domains, validate_ports,
+    ensure_private_hop_dir, normalize_domains, validate_antigravity_magicdns, validate_ports,
 };
 use crate::singbox_config::{self, LOCAL_IP, Options, PORT_CLASH};
 use crate::sni::{self, SniServer};
@@ -75,6 +75,7 @@ pub struct UserConfig {
     pub proxy_link: String,
     pub presets: DomainPresets,
     pub proxy_all_google: bool,
+    pub antigravity_magicdns: bool,
     pub custom_domains: Vec<String>,
     pub ads_allow: Vec<String>,
     pub check_targets: CheckTargets,
@@ -115,6 +116,7 @@ pub struct Shared {
     /// Актуальный список доменов для SNI-пересыльщика.
     pub custom_domains: Arc<Mutex<Vec<String>>>,
     pub proxy_all_google: Arc<AtomicBool>,
+    pub antigravity_magicdns: Arc<AtomicBool>,
     /// Актуальный основной порт для SNI-пересыльщика.
     pub sni_main_port: Arc<AtomicU16>,
     /// Актуальный порт Antigravity для SNI-пересыльщика.
@@ -132,6 +134,7 @@ impl Shared {
         &self,
         domains: &[String],
         proxy_all_google: bool,
+        antigravity_magicdns: bool,
         main_port: u16,
         antigravity_port: u16,
     ) {
@@ -139,6 +142,7 @@ impl Shared {
         let mut custom_domains = self.custom_domains.lock().unwrap();
         *custom_domains = domains.to_vec();
         self.proxy_all_google.store(proxy_all_google, Ordering::SeqCst);
+        self.antigravity_magicdns.store(antigravity_magicdns, Ordering::SeqCst);
         self.sni_main_port.store(main_port, Ordering::SeqCst);
         self.sni_antigravity_port.store(antigravity_port, Ordering::SeqCst);
     }
@@ -296,6 +300,7 @@ pub(crate) fn apply_config_locked(shared: &Shared) -> Result<()> {
             antigravity_port: st.antigravity_port,
             custom_domains: &domains,
             proxy_all_google: st.proxy_all_google,
+            antigravity_magicdns: st.antigravity_magicdns,
             ads: ads.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
             dns_in,
             dns_redirect,
@@ -379,6 +384,7 @@ impl Core {
         let domains = settings.effective_domains();
         let custom_domains = Arc::new(Mutex::new(domains.clone()));
         let proxy_all_google = Arc::new(AtomicBool::new(settings.proxy_all_google));
+        let antigravity_magicdns = Arc::new(AtomicBool::new(settings.antigravity_magicdns));
         let sni_main_port = Arc::new(AtomicU16::new(settings.main_port));
         let sni_antigravity_port = Arc::new(AtomicU16::new(settings.antigravity_port));
         let (dns_in_up, sni_srv, sni_up) = if platform.supports_dns_sni() {
@@ -388,6 +394,7 @@ impl Core {
                 sni_antigravity_port.clone(),
                 custom_domains.clone(),
                 proxy_all_google.clone(),
+                antigravity_magicdns.clone(),
             );
             let sni_ok = srv.is_some();
             (dns_ok, srv, sni_ok)
@@ -402,7 +409,7 @@ impl Core {
         };
 
         let mut blocked = !has_any;
-        if has_any {
+        if has_any || settings.antigravity_magicdns {
             let cfg_res = singbox_config::build_for_paths(
                 &Options {
                     own: own.as_ref(),
@@ -417,6 +424,7 @@ impl Core {
                     antigravity_port: settings.antigravity_port,
                     custom_domains: &domains,
                     proxy_all_google: settings.proxy_all_google,
+                    antigravity_magicdns: settings.antigravity_magicdns,
                     ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
                     dns_in: dns_in_up,
                     dns_redirect,
@@ -436,11 +444,12 @@ impl Core {
             log("серверы ещё не добавлены — жду настройки пользователя");
         }
 
-        let pac_body = Arc::new(Mutex::new(pac::pac_text(
+        let pac_body = Arc::new(Mutex::new(pac::pac_text_with_magic(
             settings.main_port,
             settings.antigravity_port,
             &domains,
             settings.proxy_all_google,
+            settings.antigravity_magicdns,
         )));
         let ports = supervisor_ports(settings.main_port, settings.antigravity_port);
         let shared = Arc::new(Shared {
@@ -465,6 +474,7 @@ impl Core {
             sni_main_port,
             sni_antigravity_port,
             proxy_all_google,
+            antigravity_magicdns,
             supervisor: OnceLock::new(),
             config_gen: AtomicU64::new(1),
             net_gen: AtomicU64::new(1),
@@ -524,6 +534,11 @@ impl Core {
         &self.shared.paths
     }
 
+    pub fn magic_probe_port(&self) -> Option<u16> {
+        let st = self.shared.settings.lock().unwrap();
+        (st.antigravity_magicdns && st.check_targets.antigravity).then_some(st.antigravity_port)
+    }
+
     pub fn state(&self) -> &Arc<State> {
         &self.shared.state
     }
@@ -546,6 +561,7 @@ impl Core {
             proxy_link: srv.proxy.map(|s| s.link).unwrap_or_default(),
             presets: st.presets,
             proxy_all_google: st.proxy_all_google,
+            antigravity_magicdns: st.antigravity_magicdns,
             custom_domains: st.custom_domains,
             ads_allow: st.ads_allow,
             check_targets: st.check_targets,
@@ -576,11 +592,19 @@ impl Core {
         } else {
             Some(hy2::parse(udp_trimmed)?)
         };
+        let old_servers = self.shared.servers.lock().unwrap().clone();
+        let unchanged_proxy = old_servers.proxy.as_ref().filter(|old| {
+            !proxy_trimmed.is_empty() && old.link.trim() == proxy_trimmed
+        });
         let proxy_chk_port = self.shared.proxy_check_port.load(Ordering::SeqCst);
         let proxy_parsed = if proxy_trimmed.is_empty() {
             None
         } else {
-            let p = ProxyLink::parse_and_probe(proxy_trimmed)?;
+            let p = if unchanged_proxy.is_some() {
+                ProxyLink::parse(proxy_trimmed)?
+            } else {
+                ProxyLink::parse_and_probe(proxy_trimmed)?
+            };
             if p.conflicts_with_hop_ports(input.main_port, input.antigravity_port, &[proxy_chk_port]) {
                 bail!(
                     "Внешний прокси не может указывать на локальный порт Hop ({})",
@@ -590,7 +614,6 @@ impl Core {
             Some(p)
         };
 
-        let old_servers = self.shared.servers.lock().unwrap().clone();
         let (old_main_port, cur_exit) = {
             let st = self.shared.settings.lock().unwrap();
             (st.main_port, st.exit)
@@ -616,15 +639,17 @@ impl Core {
                     .unwrap_or_else(|| p.display_name());
                 OwnServer { link: udp_trimmed.to_string(), name }
             }),
-            proxy: proxy_parsed.as_ref().map(|p| {
-                let norm = p.normalized_link();
-                let name = old_servers
-                    .proxy
-                    .as_ref()
-                    .filter(|old| old.link.trim() == proxy_trimmed || old.link.trim() == norm)
-                    .map(|old| old.name.clone())
-                    .unwrap_or_else(|| p.display_name());
-                OwnServer { link: norm, name }
+            proxy: unchanged_proxy.cloned().or_else(|| {
+                proxy_parsed.as_ref().map(|p| {
+                    let link = p.normalized_link();
+                    let name = old_servers
+                        .proxy
+                        .as_ref()
+                        .filter(|old| old.link.trim() == link)
+                        .map(|old| old.name.clone())
+                        .unwrap_or_else(|| p.display_name());
+                    OwnServer { link, name }
+                })
             }),
         };
 
@@ -632,6 +657,7 @@ impl Core {
             new_servers.fallback = old_servers.fallback.clone();
         }
         let fallback = parse_fallback(&new_servers);
+        validate_antigravity_magicdns(input.antigravity_magicdns, fallback.is_some())?;
         let next_exit = match cur_exit {
             ExitSetting::Own if own_parsed.is_none() => ExitSetting::Auto,
             ExitSetting::OwnUdp if udp_parsed.is_none() => ExitSetting::Auto,
@@ -655,6 +681,7 @@ impl Core {
                 st.antigravity_port = input.antigravity_port;
                 st.presets = input.presets;
                 st.proxy_all_google = input.proxy_all_google;
+                st.antigravity_magicdns = input.antigravity_magicdns;
                 st.custom_domains = input.custom_domains;
                 st.ads_allow = normalized_ads_allow;
                 st.check_targets = input.check_targets;
@@ -665,14 +692,16 @@ impl Core {
             self.shared.update_sni_routing(
                 &effective_domains,
                 input.proxy_all_google,
+                input.antigravity_magicdns,
                 input.main_port,
                 input.antigravity_port,
             );
-            *self.shared.pac_body.lock().unwrap() = pac::pac_text(
+            *self.shared.pac_body.lock().unwrap() = pac::pac_text_with_magic(
                 input.main_port,
                 input.antigravity_port,
                 &effective_domains,
                 input.proxy_all_google,
+                input.antigravity_magicdns,
             );
             self.supervisor
                 .set_ports(supervisor_ports(input.main_port, input.antigravity_port));
@@ -745,6 +774,7 @@ impl Core {
                 antigravity_port: input.antigravity_port,
                 custom_domains: &effective_domains,
                 proxy_all_google: input.proxy_all_google,
+                antigravity_magicdns: input.antigravity_magicdns,
                 ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
                 dns_in,
                 dns_redirect,
@@ -779,6 +809,7 @@ impl Core {
             st.antigravity_port = input.antigravity_port;
             st.presets = input.presets;
             st.proxy_all_google = input.proxy_all_google;
+            st.antigravity_magicdns = input.antigravity_magicdns;
             st.custom_domains = input.custom_domains;
             st.ads_allow = normalized_ads_allow;
             st.check_targets = input.check_targets;
@@ -799,14 +830,16 @@ impl Core {
         self.shared.update_sni_routing(
             &effective_domains,
             input.proxy_all_google,
+            input.antigravity_magicdns,
             input.main_port,
             input.antigravity_port,
         );
-        *self.shared.pac_body.lock().unwrap() = pac::pac_text(
+        *self.shared.pac_body.lock().unwrap() = pac::pac_text_with_magic(
             input.main_port,
             input.antigravity_port,
             &effective_domains,
             input.proxy_all_google,
+            input.antigravity_magicdns,
         );
         {
             let mut cur = self.shared.bound_iface.lock().unwrap();
@@ -906,6 +939,7 @@ impl Core {
             proxy_link,
             presets: profile.settings.presets,
             proxy_all_google: profile.settings.proxy_all_google,
+            antigravity_magicdns: profile.settings.antigravity_magicdns,
             custom_domains: profile.settings.custom_domains,
             ads_allow: profile.settings.ads_allow,
             check_targets: profile.settings.check_targets,
@@ -1377,6 +1411,43 @@ mod tests {
         );
         assert_eq!(platform.sysproxy_calls.load(Ordering::SeqCst), 0);
 
+        core.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn magicdns_without_fallback_is_rejected_without_writes_and_can_be_disabled() {
+        let dir = temp_dir("magicdns");
+        let paths = CorePaths::with_data_and_bin(&dir, "nonexistent-sing-box-bin");
+        let settings = Settings::default();
+        settings.save(&paths.settings()).unwrap();
+        let previous_settings = fs::read(paths.settings()).unwrap();
+        let platform = MockPlatform::new();
+        let core = Core::start(paths.clone(), platform.clone()).unwrap();
+        let mut input = core.current_config();
+        input.antigravity_magicdns = true;
+        let err = core.save_config(input).unwrap_err();
+        assert!(err.to_string().contains("резервный TCP-сервер"));
+        assert_eq!(fs::read(paths.settings()).unwrap(), previous_settings);
+        assert!(!paths.servers().exists());
+        assert!(!paths.sing_box_config().exists());
+        assert!(!core.current_config().antigravity_magicdns);
+        assert_eq!(platform.controller.restart_calls.load(Ordering::SeqCst), 0);
+        core.shutdown();
+        drop(core);
+
+        Settings { antigravity_magicdns: true, ..settings }
+            .save(&paths.settings())
+            .unwrap();
+        let core = Core::start(paths.clone(), platform.clone()).unwrap();
+        assert_eq!(*platform.start_blocked.lock().unwrap(), Some(true));
+        let mut input = core.current_config();
+        assert!(input.antigravity_magicdns);
+        input.antigravity_magicdns = false;
+        core.save_config(input).unwrap();
+        assert!(!Settings::load(&paths.settings()).antigravity_magicdns);
+        assert!(!core.shared.antigravity_magicdns.load(Ordering::SeqCst));
+        assert!(core.snapshot().config_error.is_none());
         core.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }

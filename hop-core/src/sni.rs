@@ -102,6 +102,7 @@ pub fn start_on(
         main_port,
         custom_domains,
         proxy_all_google,
+        Arc::new(AtomicBool::new(false)),
     )
 }
 
@@ -110,6 +111,7 @@ pub(crate) fn start_with_ports(
     antigravity_port: Arc<AtomicU16>,
     custom_domains: Arc<Mutex<Vec<String>>>,
     proxy_all_google: Arc<AtomicBool>,
+    antigravity_magicdns: Arc<AtomicBool>,
 ) -> Option<SniServer> {
     start_on_with_ports(
         LOCAL_IP,
@@ -118,6 +120,7 @@ pub(crate) fn start_with_ports(
         antigravity_port,
         custom_domains,
         proxy_all_google,
+        antigravity_magicdns,
     )
 }
 
@@ -128,6 +131,7 @@ fn start_on_with_ports(
     antigravity_port: Arc<AtomicU16>,
     custom_domains: Arc<Mutex<Vec<String>>>,
     proxy_all_google: Arc<AtomicBool>,
+    antigravity_magicdns: Arc<AtomicBool>,
 ) -> Option<SniServer> {
     let listener = match TcpListener::bind((ip, port)) {
         Ok(l) => l,
@@ -176,6 +180,7 @@ fn start_on_with_ports(
                     let main_p = main_port.clone();
                     let antigravity_p = antigravity_port.clone();
                     let all_google = proxy_all_google.clone();
+                    let magic = antigravity_magicdns.clone();
                     let conns_c = conns2.clone();
                     let stop_c = stop2.clone();
                     std::thread::spawn(move || {
@@ -186,6 +191,9 @@ fn start_on_with_ports(
                         }
                         let route = |host: &str| {
                             let domains = domains.lock().unwrap();
+                            if magic.load(Ordering::Relaxed) && host == crate::singbox_config::GOOGLE_USERINFO {
+                                return Some(antigravity_p.load(Ordering::Relaxed));
+                            }
                             upstream_port(
                                 host,
                                 &domains,
@@ -694,6 +702,7 @@ mod tests {
             antigravity_port.clone(),
             Arc::new(Mutex::new(Vec::new())),
             all_google.clone(),
+            Arc::new(AtomicBool::new(false)),
         )
         .expect("bind free port");
 

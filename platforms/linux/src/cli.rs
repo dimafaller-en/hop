@@ -779,7 +779,8 @@ mod linux_exec {
     use hop_core::profile::HopProfile;
     use hop_core::proxy_link::ProxyLink;
     use hop_core::settings::{
-        ExitSetting, OwnServer, Servers, Settings, parse_custom_domains, validate_ports,
+        ExitSetting, OwnServer, Servers, Settings, parse_custom_domains,
+        validate_antigravity_magicdns, validate_ports,
     };
     use hop_core::singbox_config::{self, Options};
     use hop_core::state::ExitKind;
@@ -966,6 +967,7 @@ mod linux_exec {
                 proxy_link: proxy_raw,
                 presets: existing_settings.presets,
                 proxy_all_google: existing_settings.proxy_all_google,
+                antigravity_magicdns: existing_settings.antigravity_magicdns,
                 custom_domains,
                 ads_allow: existing_settings.ads_allow,
                 check_targets: existing_settings.check_targets,
@@ -999,6 +1001,10 @@ mod linux_exec {
                 .as_ref()
                 .and_then(|s| TcpLink::parse(&s.link).ok());
 
+            validate_antigravity_magicdns(
+                existing_settings.antigravity_magicdns,
+                fallback_parsed.is_some() && (tcp_parsed.is_some() || udp_parsed.is_some()),
+            )?;
             let mut settings = existing_settings;
             settings.main_port = args.main_port;
             settings.antigravity_port = args.ag_port;
@@ -1042,6 +1048,7 @@ mod linux_exec {
                         main_port: settings.main_port,
                         antigravity_port: settings.antigravity_port,
                         proxy_all_google: settings.proxy_all_google,
+                        antigravity_magicdns: settings.antigravity_magicdns,
                         custom_domains: &effective_domains,
                         ads: None,
                         dns_in: false,
@@ -1550,6 +1557,7 @@ mod linux_exec {
         }
         st.presets = profile.settings.presets;
         st.proxy_all_google = profile.settings.proxy_all_google;
+        st.antigravity_magicdns = profile.settings.antigravity_magicdns;
         st.custom_domains = profile.settings.custom_domains;
         st.ads_allow = profile.settings.ads_allow;
         st.check_targets = profile.settings.check_targets;
@@ -1592,6 +1600,7 @@ mod linux_exec {
                         main_port: st.main_port,
                         antigravity_port: st.antigravity_port,
                         proxy_all_google: st.proxy_all_google,
+                        antigravity_magicdns: st.antigravity_magicdns,
                         custom_domains: &effective_domains,
                         ads: None,
                         dns_in: false,
@@ -1893,6 +1902,7 @@ mod tests {
                 proxy_link: String::new(),
                 presets: DomainPresets::default(),
                 proxy_all_google: false,
+                antigravity_magicdns: false,
                 custom_domains: vec![],
                 ads_allow: vec![],
                 check_targets: CheckTargets::default(),

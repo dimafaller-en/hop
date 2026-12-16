@@ -94,6 +94,19 @@ pub fn classify(status: Option<u16>, text: &str) -> &'static str {
 
 /// Выполняет запросы без учётных данных. Проверка занимает до 40 секунд.
 pub fn diagnose(port: u16) -> Value {
+    diagnose_endpoints(port, &ENDPOINTS)
+}
+
+/// Проверка клиентского маршрута не меняет результаты выбора основного выхода.
+pub fn magic_route_reachable(port: u16) -> bool {
+    let result = diagnose_endpoints(port, &ENDPOINTS[2..3]);
+    let check = &result["checks"][0];
+    check["source"] == "endpoint" && matches!(
+        check["class"].as_str(), Some("http_reachable" | "unauthorized")
+    )
+}
+
+fn diagnose_endpoints(port: u16, endpoints: &[(&str, Option<&str>)]) -> Value {
     let proxy_address = format!("http://127.0.0.1:{port}");
     let proxy = Proxy::builder(ProxyProtocol::Http)
         .host("127.0.0.1")
@@ -118,8 +131,8 @@ pub fn diagnose(port: u16) -> Value {
         .build()
         .into();
 
-    let checks: Vec<Value> = ENDPOINTS
-        .into_iter()
+    let checks: Vec<Value> = endpoints
+        .iter().copied()
         .map(|(endpoint, content_type)| probe(&agent, endpoint, content_type))
         .collect();
     json!({

@@ -85,6 +85,16 @@ pub const ANTIGRAVITY_API: &[&str] = &[
     "generativelanguage.googleapis.com",
     "jetski-webchannel.googleapis.com",
 ];
+// Только API Antigravity. Не распространять на весь googleapis.com, Gemini или OAuth.
+const MAGIC_API: &[&str] = &[
+    "aicode.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "autopush-cloudcode-pa.sandbox.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
+    "businessaicode.googleapis.com",
+];
+pub(crate) const GOOGLE_USERINFO: &str = "www.googleapis.com";
 // Хосты входа в аккаунт Google и обмена токенами.
 pub(crate) const GOOGLE_ACCOUNT_HOSTS: &[&str] = &[
     "accounts.google.com",
@@ -273,6 +283,7 @@ pub struct Options<'a> {
     pub custom_domains: &'a [String],
     /// Направлять все известные домены Google через селектор Antigravity.
     pub proxy_all_google: bool,
+    pub antigravity_magicdns: bool,
     /// Блокировка рекламы: путь к списку (.srs) и исключения. None — выключена.
     pub ads: Option<(&'a str, &'a [String])>,
     /// Включать локальный DNS-сервер (127.0.0.2:53) и DoH-резолвер.
@@ -368,6 +379,34 @@ pub fn strict_fallback(link: &TcpLink, port: u16, interface: Option<&str>) -> Re
     }))
 }
 
+fn add_magic_routes(rules: &mut Vec<Value>) {
+    let auth = GOOGLE_ACCOUNT_HOSTS.iter().copied()
+        .chain([GOOGLE_USERINFO])
+        .map(str::to_owned)
+        .chain(GOOGLE_REGIONAL_SUFFIXES.split_whitespace().map(|tld| format!("accounts.google.{tld}")));
+    rules.push(json!({
+        "domain": include_absolute_dns_names(auth),
+        "outbound": "fallback"
+    }));
+    // При подключении по IP sniff даёт имя TLS, но resolve требует именно домен
+    // назначения. Восстанавливаем исходное имя для каждого разрешённого хоста.
+    for &host in MAGIC_API {
+        rules.push(json!({
+            "domain": [host, format!("{host}.")], "port": 443,
+            "action": "route-options", "override_address": host
+        }));
+    }
+    let names = include_absolute_dns_names(MAGIC_API.iter().copied().map(str::to_owned));
+    rules.push(json!({
+        "domain": names, "port": 443, "action": "resolve",
+        "server": "ag-magic", "strategy": "ipv4_only", "timeout": "6s",
+        "disable_optimistic_cache": true
+    }));
+    // При ошибке resolve sing-box завершает соединение. Ни один из этих
+    // маршрутов не участвует в переключении общего селектора.
+    rules.push(json!({"domain": names, "port": 443, "outbound": "fallback"}));
+}
+
 pub fn build(o: &Options) -> Value {
     let mut inbounds = vec![
         mixed("main", o.main_port),
@@ -455,6 +494,9 @@ pub fn build(o: &Options) -> Value {
         }));
     }
 
+    if o.antigravity_magicdns {
+        add_magic_routes(&mut rules);
+    }
     if o.proxy_all_google {
         let google = google_domains();
         let domains = include_absolute_dns_names(google.exact.iter().copied().map(str::to_owned));
@@ -517,7 +559,7 @@ pub fn build(o: &Options) -> Value {
         .map(|(path, _)| json!({ "type": "local", "tag": "ads", "format": "binary", "path": path }))
         .into_iter()
         .collect();
-    let (dns_val, resolver_tag) = if o.dns_in {
+    let (mut dns_val, resolver_tag) = if o.dns_in {
         let ts_hosts: Vec<&str> = o
             .own
             .map(|l| l.host())
@@ -540,6 +582,13 @@ pub fn build(o: &Options) -> Value {
         )
     };
 
+    if o.antigravity_magicdns {
+        dns_val["servers"].as_array_mut().unwrap().push(json!({
+            "type": "https", "tag": "ag-magic", "server": "dns.magicdns.ru",
+            "path": "/dns-query", "detour": "fallback",
+            "tls": {"enabled": true, "server_name": "dns.magicdns.ru"}
+        }));
+    }
     json!({
         "log": { "level": "info", "output": "logs/sing-box.log", "timestamp": true },
         "dns": dns_val,
@@ -594,6 +643,12 @@ fn dns(o: &Options, exact_hosts: &[String], ts_hosts: &[&str]) -> Value {
         rules.push(json!({ "domain": ts_hosts, "server": "ts-dns" }));
     }
     if o.dns_redirect {
+        if o.antigravity_magicdns && !o.proxy_all_google {
+            append_dns_redirect(
+                &mut rules, &include_absolute_dns_names([GOOGLE_USERINFO.to_owned()].into_iter()),
+                &[] as &[&str; 0], &["AAAA", "HTTPS", "SVCB"],
+            );
+        }
         if o.proxy_all_google {
             let google = google_domains();
             if let Some(allow) = ads {
@@ -673,6 +728,10 @@ pub fn random_secret() -> String {
 /// Построить конфиг и подставить путь к журналу `paths.sing_box_log()`,
 /// если `logs_dir` отличается от стандартного `<data_dir>/logs`.
 pub fn build_for_paths(o: &Options, paths: &CorePaths) -> Result<Value> {
+    crate::settings::validate_antigravity_magicdns(o.antigravity_magicdns, o.fallback.is_some())?;
+    if o.antigravity_magicdns && o.fallback.is_some_and(|link| link.to_outbound()["tls"]["insecure"] == true) {
+        bail!("Для MagicDNS нужна проверка TLS на резервном сервере.");
+    }
     if o.fallback.is_some() && [o.main_port, o.antigravity_port, o.proxy_check_port.unwrap_or(1412)]
         .contains(&ExitKind::Fallback.check_port())
     {
@@ -774,11 +833,50 @@ mod tests {
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             custom_domains: &[],
             proxy_all_google: false,
+            antigravity_magicdns: false,
             ads: None,
             dns_in: false,
             dns_redirect: false,
             dns_server: None,
             dns_bootstrap: None,
+        }
+    }
+
+    #[test]
+    fn magic_dns_is_scoped_to_ag_before_google_presets_and_after_probes() {
+        let server = link();
+        for all in [true, false] {
+            let mut opts = Options {
+                own: Some(&server), fallback: Some(&server), dns_in: true, dns_redirect: true,
+                proxy_all_google: all, antigravity_magicdns: true, ..base_opts()
+            };
+            let cfg = build(&opts);
+            let servers = &cfg["dns"]["servers"];
+            assert_eq!(servers.as_array().unwrap().last().unwrap()["detour"], "fallback");
+            assert_eq!(cfg["dns"]["final"], "doh");
+            let rules = cfg["route"]["rules"].as_array().unwrap();
+            let i = rules.iter().position(|r| r["server"] == "ag-magic").unwrap();
+            assert_eq!(rules[i]["action"], "resolve");
+            assert_eq!(rules[i]["port"], 443);
+            assert_eq!(rules[i+1]["outbound"], "fallback");
+            assert_eq!(rules[i+1]["domain"], rules[i]["domain"]);
+            let domains = rules[i]["domain"].as_array().unwrap();
+            assert_eq!(domains.len(), 12);
+            for host in ["aicode.googleapis.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"] {
+                assert!(domains.contains(&json!(host)));
+                assert!(rules[..i].iter().any(|r| r["override_address"] == host));
+            }
+            let auth = &rules[i-MAGIC_API.len()-1];
+            assert_eq!(auth["outbound"], "fallback");
+            for host in ["accounts.google.com", "oauth2.googleapis.com", GOOGLE_USERINFO] {
+                assert!(auth["domain"].as_array().unwrap().contains(&json!(host)));
+                assert!(!domains.contains(&json!(host)));
+            }
+            assert!(!domains.contains(&json!("generativelanguage.googleapis.com")));
+            assert!(rules[..i].iter().any(|r| r["inbound"] == "chk-own"));
+            assert!(rules[i+2..].iter().any(|r| r["outbound"] == "antigravity"));
+            opts.antigravity_magicdns = false;
+            assert!(!build(&opts).to_string().contains("ag-magic"));
         }
     }
 

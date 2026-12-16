@@ -31,6 +31,16 @@ pub fn pac_text(
     custom_domains: &[String],
     proxy_all_google: bool,
 ) -> String {
+    pac_text_with_magic(main_port, antigravity_port, custom_domains, proxy_all_google, false)
+}
+
+pub fn pac_text_with_magic(
+    main_port: u16,
+    antigravity_port: u16,
+    custom_domains: &[String],
+    proxy_all_google: bool,
+    antigravity_magicdns: bool,
+) -> String {
     let exact: BTreeMap<_, _> = antigravity_exact_hosts()
         .iter()
         .map(|name| (name, true))
@@ -67,10 +77,20 @@ function isGoogleDomain(host) {{
     } else {
         (
             String::new(),
-            format!(
-                "  if (matchesSuffix(host, {})) return \"DIRECT\";\n",
-                serde_json::json!(ANTIGRAVITY_DIRECT_GOOGLEAPIS),
-            ),
+            {
+                let mut code = String::new();
+                if antigravity_magicdns {
+                    code.push_str(&format!(
+                        "  if (host == \"{}\") return \"PROXY 127.0.0.1:{antigravity_port}\";\n",
+                        crate::singbox_config::GOOGLE_USERINFO
+                    ));
+                }
+                code.push_str(&format!(
+                    "  if (matchesSuffix(host, {})) return \"DIRECT\";\n",
+                    serde_json::json!(ANTIGRAVITY_DIRECT_GOOGLEAPIS),
+                ));
+                code
+            },
         )
     };
     format!(
@@ -236,6 +256,14 @@ mod tests {
         assert!(p.contains("if (isGoogleDomain(host)) return \"PROXY 127.0.0.1:1414\";"));
         assert!(p.contains("PROXY 127.0.0.1:1500; DIRECT"));
         assert!(p.contains("\"cursor.sh\""));
+    }
+
+    #[test]
+    fn magic_userinfo_precedes_the_direct_google_exception() {
+        let p = pac_text_with_magic(1400, 1414, &[], false, true);
+        let rule = "if (host == \"www.googleapis.com\") return \"PROXY 127.0.0.1:1414\";";
+        assert!(p.find(rule).unwrap() < p.find("if (matchesSuffix(host,").unwrap());
+        assert!(!pac_text(1400, 1414, &[], false).contains(rule));
     }
 
     #[test]

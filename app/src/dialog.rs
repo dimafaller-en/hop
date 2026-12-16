@@ -54,6 +54,7 @@ const ID_CLEAR_PROXY: i32 = 118;
 const ID_IMPORT: i32 = 119;
 const ID_EXPORT: i32 = 120;
 const ID_PROXY_ALL_GOOGLE: i32 = 121;
+const ID_MAGICDNS: i32 = 122;
 const WM_RESULT: u32 = WM_APP + 1;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 const WM_DETECT_RESULT: u32 = WM_APP + 3;
@@ -75,6 +76,7 @@ struct Ctx {
     preset_dev: HWND,
     preset_design: HWND,
     proxy_all_google: HWND,
+    magicdns: HWND,
     domains: HWND,
     ads_allow: HWND,
     chk_anthropic: HWND,
@@ -173,6 +175,7 @@ unsafe fn reload_form_fields(c: &Ctx, cfg: &UserConfig) {
             (c.preset_dev, cfg.presets.dev_ai),
             (c.preset_design, cfg.presets.design),
             (c.proxy_all_google, cfg.proxy_all_google),
+            (c.magicdns, cfg.antigravity_magicdns),
             (c.chk_anthropic, cfg.check_targets.anthropic),
             (c.chk_openai, cfg.check_targets.openai),
             (c.chk_ag, cfg.check_targets.antigravity),
@@ -326,6 +329,7 @@ unsafe fn set_controls_enabled(c: &Ctx, on: bool) {
             c.preset_dev,
             c.preset_design,
             c.proxy_all_google,
+            c.magicdns,
             c.domains,
             c.ads_allow,
             c.chk_anthropic,
@@ -440,6 +444,7 @@ unsafe fn run(core: Arc<Core>, guard: &mut OpenGuard) -> windows::core::Result<(
             preset_dev: HWND::default(),
             preset_design: HWND::default(),
             proxy_all_google: HWND::default(),
+            magicdns: HWND::default(),
             domains: HWND::default(),
             ads_allow: HWND::default(),
             chk_anthropic: HWND::default(),
@@ -679,8 +684,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     hwnd,
                     "Все сервисы Google через Hop",
                     current.proxy_all_google,
-                    (16, 230, 260, 20),
+                    (16, 230, 242, 20),
                     ID_PROXY_ALL_GOOGLE,
+                );
+                c.magicdns = checkbox(
+                    hwnd,
+                    "Antigravity через MagicDNS",
+                    current.antigravity_magicdns,
+                    (266, 230, 238, 20),
+                    ID_MAGICDNS,
                 );
 
                 child(
@@ -845,6 +857,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     pd_h,
                     pds_h,
                     proxy_all_google_h,
+                    magicdns_h,
                     ca_h,
                     co_h,
                     cag_h,
@@ -866,6 +879,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         c.preset_dev,
                         c.preset_design,
                         c.proxy_all_google,
+                        c.magicdns,
                         c.chk_anthropic,
                         c.chk_openai,
                         c.chk_ag,
@@ -1040,6 +1054,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         proxy_link,
                         presets,
                         proxy_all_google,
+                        antigravity_magicdns: is_checked(magicdns_h),
                         custom_domains,
                         ads_allow,
                         check_targets,

@@ -1034,7 +1034,7 @@ fn format_check_summary(c: Option<ExitCheck>) -> String {
     for (name, probe) in [
         ("Anthropic", c.anthropic),
         ("OpenAI", c.openai),
-        ("Antigravity", c.antigravity),
+        ("Antigravity HTTP", c.antigravity),
     ] {
         if let Some(p) = probe {
             parts.push(format!("{name}: {}", format_verdict(p)));
@@ -1094,6 +1094,7 @@ pub fn build_report(shared: &Shared) -> String {
     let tcp_configured = if servers.own.is_some() { "настроен" } else { "не задан" };
     let udp_configured = if servers.own_udp.is_some() { "настроен" } else { "не задан" };
     let proxy_configured = if servers.proxy.is_some() { "настроен" } else { "не задан" };
+    let magicdns_configured = if settings.antigravity_magicdns { "включён" } else { "выключен" };
 
     let sysproxy_status = if !shared.platform.supports_sysproxy() {
         "не поддерживается на этой ОС".to_string()
@@ -1156,6 +1157,7 @@ pub fn build_report(shared: &Shared) -> String {
     out.push_str(&format!("TCP-сервер: {tcp_configured}\n"));
     out.push_str(&format!("UDP-сервер: {udp_configured}\n"));
     out.push_str(&format!("Сторонний прокси: {proxy_configured}\n"));
+    out.push_str(&format!("Режим Antigravity через MagicDNS в настройках: {magicdns_configured}\n"));
     if servers.own.is_some() {
         out.push_str(&format!("Проверка TCP: {}\n", format_check_summary(snap.own_check)));
     }
@@ -1469,6 +1471,7 @@ mod tests {
             sni_up: AtomicBool::new(false),
             custom_domains: Arc::new(Mutex::new(Vec::new())),
             proxy_all_google: Arc::new(AtomicBool::new(false)),
+            antigravity_magicdns: Arc::new(AtomicBool::new(false)),
             sni_main_port: Arc::new(std::sync::atomic::AtomicU16::new(1400)),
             sni_antigravity_port: Arc::new(std::sync::atomic::AtomicU16::new(1414)),
             supervisor: OnceLock::new(),

@@ -15,6 +15,8 @@ pub struct UserConfigDto {
     pub presets: DomainPresets,
     #[serde(default)]
     pub proxy_all_google: bool,
+    #[serde(default)]
+    pub antigravity_magicdns: bool,
     pub custom_domains: Vec<String>,
     pub ads_allow: Vec<String>,
     pub check_targets: CheckTargets,
@@ -30,6 +32,7 @@ impl From<&UserConfig> for UserConfigDto {
             proxy_link: c.proxy_link.clone(),
             presets: c.presets,
             proxy_all_google: c.proxy_all_google,
+            antigravity_magicdns: c.antigravity_magicdns,
             custom_domains: c.custom_domains.clone(),
             ads_allow: c.ads_allow.clone(),
             check_targets: c.check_targets,
@@ -53,6 +56,7 @@ impl From<UserConfigDto> for UserConfig {
             proxy_link: d.proxy_link,
             presets: d.presets,
             proxy_all_google: d.proxy_all_google,
+            antigravity_magicdns: d.antigravity_magicdns,
             custom_domains: d.custom_domains,
             ads_allow: d.ads_allow,
             check_targets: d.check_targets,
@@ -426,6 +430,7 @@ mod tests {
                     design: true,
                 },
                 proxy_all_google: true,
+                antigravity_magicdns: true,
                 custom_domains: vec!["example.com".into()],
                 ads_allow: vec!["allowed.example".into()],
                 check_targets: CheckTargets::default(),
@@ -462,8 +467,10 @@ mod tests {
     fn reads_config_without_google_routing_setting() {
         let mut json = serde_json::to_value(sample_state().config).unwrap();
         json.as_object_mut().unwrap().remove("proxy_all_google");
+        json.as_object_mut().unwrap().remove("antigravity_magicdns");
         let config: UserConfigDto = serde_json::from_value(json).unwrap();
         assert!(!config.proxy_all_google);
+        assert!(!config.antigravity_magicdns);
     }
 
     #[test]

@@ -244,11 +244,14 @@ impl InterfaceGrace {
     }
 }
 
-fn recovery_hosts(all_google: bool) -> Vec<&'static str> {
+fn recovery_hosts(all_google: bool, antigravity_magicdns: bool) -> Vec<&'static str> {
     let mut names = singbox_config::ANTIGRAVITY_API.to_vec();
     names.extend_from_slice(singbox_config::GOOGLE_ACCOUNT_HOSTS);
+    if all_google || antigravity_magicdns {
+        names.push(singbox_config::GOOGLE_USERINFO);
+    }
     if all_google {
-        names.extend(["www.googleapis.com", "play.googleapis.com"]);
+        names.push("play.googleapis.com");
     }
     names
 }
@@ -297,6 +300,7 @@ fn refresh_network(shared: &Shared, network: (Option<String>, Option<String>)) -
             antigravity_port: st.antigravity_port,
             custom_domains: &domains,
             proxy_all_google: st.proxy_all_google,
+            antigravity_magicdns: st.antigravity_magicdns,
             ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
             dns_in,
             dns_redirect,
@@ -507,7 +511,10 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             && shared.dns_in_up.load(Ordering::SeqCst)
             && shared.sni_up.load(Ordering::SeqCst)
         {
-            let hosts = recovery_hosts(shared.proxy_all_google.load(Ordering::SeqCst));
+            let hosts = recovery_hosts(
+                shared.proxy_all_google.load(Ordering::SeqCst),
+                shared.antigravity_magicdns.load(Ordering::SeqCst),
+            );
             shared.platform.invalidate_dns_entries(&hosts);
         }
         recovering = false;
@@ -703,7 +710,7 @@ mod decide_tests {
 
     #[test]
     fn recovery_only_invalidates_routed_antigravity_hosts() {
-        let basic = recovery_hosts(false);
+        let basic = recovery_hosts(false, false);
         for host in [
             "daily-cloudcode-pa.googleapis.com",
             "oauth2.googleapis.com",
@@ -714,9 +721,11 @@ mod decide_tests {
         }
         for host in ["www.googleapis.com", "play.googleapis.com"] {
             assert!(!basic.contains(&host));
-            assert!(recovery_hosts(true).contains(&host));
+            assert!(recovery_hosts(true, false).contains(&host));
         }
-        assert!(!recovery_hosts(true).contains(&"mail.google.com"));
+        assert!(recovery_hosts(false, true).contains(&singbox_config::GOOGLE_USERINFO));
+        assert!(!recovery_hosts(false, true).contains(&"play.googleapis.com"));
+        assert!(!recovery_hosts(true, false).contains(&"mail.google.com"));
     }
 
     fn cc(
