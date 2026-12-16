@@ -1157,7 +1157,7 @@ pub fn build_report(shared: &Shared) -> String {
     out.push_str(&format!("TCP-сервер: {tcp_configured}\n"));
     out.push_str(&format!("UDP-сервер: {udp_configured}\n"));
     out.push_str(&format!("Сторонний прокси: {proxy_configured}\n"));
-    out.push_str(&format!("Режим Antigravity через MagicDNS в настройках: {magicdns_configured}\n"));
+    out.push_str(&format!("Режим Google через MagicDNS в настройках: {magicdns_configured}\n"));
     if servers.own.is_some() {
         out.push_str(&format!("Проверка TCP: {}\n", format_check_summary(snap.own_check)));
     }

@@ -250,6 +250,9 @@ fn recovery_hosts(all_google: bool, antigravity_magicdns: bool) -> Vec<&'static 
     if all_google || antigravity_magicdns {
         names.push(singbox_config::GOOGLE_USERINFO);
     }
+    if antigravity_magicdns {
+        names.extend_from_slice(singbox_config::GEMINI_WEB);
+    }
     if all_google {
         names.push("play.googleapis.com");
     }

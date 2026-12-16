@@ -51,7 +51,7 @@ pub fn pac_text_with_magic(
         .copied()
         .chain(custom_domains.iter().map(String::as_str))
         .collect();
-    let (google_matcher, google_route) = if proxy_all_google {
+    let (google_matcher, google_route) = if proxy_all_google || antigravity_magicdns {
         let google = google_domains();
         let exact: BTreeMap<_, _> = google.exact.iter().map(|host| (host, true)).collect();
         let suffixes: BTreeMap<_, _> = google.suffixes.iter().map(|host| (host, true)).collect();
@@ -77,20 +77,10 @@ function isGoogleDomain(host) {{
     } else {
         (
             String::new(),
-            {
-                let mut code = String::new();
-                if antigravity_magicdns {
-                    code.push_str(&format!(
-                        "  if (host == \"{}\") return \"PROXY 127.0.0.1:{antigravity_port}\";\n",
-                        crate::singbox_config::GOOGLE_USERINFO
-                    ));
-                }
-                code.push_str(&format!(
-                    "  if (matchesSuffix(host, {})) return \"DIRECT\";\n",
-                    serde_json::json!(ANTIGRAVITY_DIRECT_GOOGLEAPIS),
-                ));
-                code
-            },
+            format!(
+                "  if (matchesSuffix(host, {})) return \"DIRECT\";\n",
+                serde_json::json!(ANTIGRAVITY_DIRECT_GOOGLEAPIS),
+            ),
         )
     };
     format!(
@@ -259,11 +249,9 @@ mod tests {
     }
 
     #[test]
-    fn magic_userinfo_precedes_the_direct_google_exception() {
-        let p = pac_text_with_magic(1400, 1414, &[], false, true);
-        let rule = "if (host == \"www.googleapis.com\") return \"PROXY 127.0.0.1:1414\";";
-        assert!(p.find(rule).unwrap() < p.find("if (matchesSuffix(host,").unwrap());
-        assert!(!pac_text(1400, 1414, &[], false).contains(rule));
+    fn magic_pac_uses_all_google_even_for_an_older_profile() {
+        assert_eq!(pac_text_with_magic(1400, 1414, &[], false, true), pac_text(1400, 1414, &[], true));
+        assert_ne!(pac_text_with_magic(1400, 1414, &[], false, true), pac_text(1400, 1414, &[], false));
     }
 
     #[test]

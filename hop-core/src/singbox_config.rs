@@ -85,14 +85,16 @@ pub const ANTIGRAVITY_API: &[&str] = &[
     "generativelanguage.googleapis.com",
     "jetski-webchannel.googleapis.com",
 ];
-// Только API Antigravity. Не распространять на весь googleapis.com, Gemini или OAuth.
-const MAGIC_API: &[&str] = &[
-    "aicode.googleapis.com",
-    "cloudcode-pa.googleapis.com",
-    "daily-cloudcode-pa.googleapis.com",
-    "autopush-cloudcode-pa.sandbox.googleapis.com",
-    "daily-cloudcode-pa.sandbox.googleapis.com",
-    "businessaicode.googleapis.com",
+// Для явного IP с распознанным SNI нужно вернуть имя перед resolve.
+// Запросы с именем обрабатывает полный список Google, включая новые поддомены.
+pub(crate) const GEMINI_WEB: &[&str] = &[
+    "gemini.google.com",
+    "geminiweb-pa.clients6.google.com",
+    "geminiweb-pa.googleapis.com",
+    "bard.google.com",
+    "policies.google.com",
+    "one.google.com",
+    "aistudio.google.com",
 ];
 pub(crate) const GOOGLE_USERINFO: &str = "www.googleapis.com";
 // Хосты входа в аккаунт Google и обмена токенами.
@@ -379,32 +381,28 @@ pub fn strict_fallback(link: &TcpLink, port: u16, interface: Option<&str>) -> Re
     }))
 }
 
-fn add_magic_routes(rules: &mut Vec<Value>) {
-    let auth = GOOGLE_ACCOUNT_HOSTS.iter().copied()
-        .chain([GOOGLE_USERINFO])
-        .map(str::to_owned)
-        .chain(GOOGLE_REGIONAL_SUFFIXES.split_whitespace().map(|tld| format!("accounts.google.{tld}")));
-    rules.push(json!({
-        "domain": include_absolute_dns_names(auth),
-        "outbound": "fallback"
-    }));
-    // При подключении по IP sniff даёт имя TLS, но resolve требует именно домен
-    // назначения. Восстанавливаем исходное имя для каждого разрешённого хоста.
-    for &host in MAGIC_API {
+fn add_magic_routes(rules: &mut Vec<Value>, domains: &[String], suffixes: &[String]) {
+    // Сохраняем TLS клиента. Подмена фиксированного IP не нужна: адреса
+    // обычных серверов и шлюзов выбирает сам DNS по каждому имени.
+    for host in ANTIGRAVITY_API.iter().chain(GEMINI_WEB).chain(GOOGLE_ACCOUNT_HOSTS)
+        .copied().chain([GOOGLE_USERINFO])
+    {
         rules.push(json!({
             "domain": [host, format!("{host}.")], "port": 443,
             "action": "route-options", "override_address": host
         }));
     }
-    let names = include_absolute_dns_names(MAGIC_API.iter().copied().map(str::to_owned));
     rules.push(json!({
-        "domain": names, "port": 443, "action": "resolve",
-        "server": "ag-magic", "strategy": "ipv4_only", "timeout": "6s",
-        "disable_optimistic_cache": true
+        "domain": domains, "domain_suffix": suffixes,
+        "port": 443, "action": "resolve", "server": "ag-magic",
+        "strategy": "ipv4_only", "timeout": "6s", "disable_optimistic_cache": true
     }));
-    // При ошибке resolve sing-box завершает соединение. Ни один из этих
-    // маршрутов не участвует в переключении общего селектора.
-    rules.push(json!({"domain": names, "port": 443, "outbound": "fallback"}));
+    // Выход к шлюзу и к обычным адресам Google остаётся на своём TCP.
+    // Отказ resolve прерывает соединение до общего селектора.
+    rules.push(json!({
+        "domain": domains, "domain_suffix": suffixes,
+        "port": 443, "outbound": "fallback"
+    }));
 }
 
 pub fn build(o: &Options) -> Value {
@@ -494,10 +492,7 @@ pub fn build(o: &Options) -> Value {
         }));
     }
 
-    if o.antigravity_magicdns {
-        add_magic_routes(&mut rules);
-    }
-    if o.proxy_all_google {
+    if o.proxy_all_google || o.antigravity_magicdns {
         let google = google_domains();
         let domains = include_absolute_dns_names(google.exact.iter().copied().map(str::to_owned));
         let suffixes = include_absolute_dns_names(google.suffixes.iter().copied().map(str::to_owned));
@@ -509,6 +504,9 @@ pub fn build(o: &Options) -> Value {
                 "rules": google_ad_filters(json!({ "domain": domains, "domain_suffix": suffixes }), allow),
                 "action": "reject",
             }));
+        }
+        if o.antigravity_magicdns {
+            add_magic_routes(&mut rules, &domains, &suffixes);
         }
         rules.push(json!({
             "domain": domains,
@@ -555,7 +553,7 @@ pub fn build(o: &Options) -> Value {
 
     let rule_sets: Vec<Value> = o
         .ads
-        .filter(|_| o.dns_in || o.proxy_all_google)
+        .filter(|_| o.dns_in || o.proxy_all_google || o.antigravity_magicdns)
         .map(|(path, _)| json!({ "type": "local", "tag": "ads", "format": "binary", "path": path }))
         .into_iter()
         .collect();
@@ -643,13 +641,7 @@ fn dns(o: &Options, exact_hosts: &[String], ts_hosts: &[&str]) -> Value {
         rules.push(json!({ "domain": ts_hosts, "server": "ts-dns" }));
     }
     if o.dns_redirect {
-        if o.antigravity_magicdns && !o.proxy_all_google {
-            append_dns_redirect(
-                &mut rules, &include_absolute_dns_names([GOOGLE_USERINFO.to_owned()].into_iter()),
-                &[] as &[&str; 0], &["AAAA", "HTTPS", "SVCB"],
-            );
-        }
-        if o.proxy_all_google {
+        if o.proxy_all_google || o.antigravity_magicdns {
             let google = google_domains();
             if let Some(allow) = ads {
                 // Исключение антирекламы пропускает Google к подмене DNS и маршруту Hop.
@@ -843,7 +835,7 @@ mod tests {
     }
 
     #[test]
-    fn magic_dns_is_scoped_to_ag_before_google_presets_and_after_probes() {
+    fn magic_dns_resolves_google_and_login_after_probes_before_selectors() {
         let server = link();
         for all in [true, false] {
             let mut opts = Options {
@@ -860,19 +852,21 @@ mod tests {
             assert_eq!(rules[i]["port"], 443);
             assert_eq!(rules[i+1]["outbound"], "fallback");
             assert_eq!(rules[i+1]["domain"], rules[i]["domain"]);
-            let domains = rules[i]["domain"].as_array().unwrap();
-            assert_eq!(domains.len(), 12);
-            for host in ["aicode.googleapis.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"] {
-                assert!(domains.contains(&json!(host)));
+            assert_eq!(rules[i+1]["domain_suffix"], rules[i]["domain_suffix"]);
+            let google = google_domains();
+            let suffixes = rules[i]["domain_suffix"].as_array().unwrap();
+            for host in ["google.com", "googleapis.com", "googleusercontent.com", "google.co.uk"] {
+                assert!(suffixes.contains(&json!(host)));
+            }
+            for host in ["gemini.google.com", "geminiweb-pa.clients6.google.com", "aicode.googleapis.com",
+                         "accounts.google.com", "oauth2.googleapis.com", GOOGLE_USERINFO] {
+                assert!(google.matches(host));
                 assert!(rules[..i].iter().any(|r| r["override_address"] == host));
             }
-            let auth = &rules[i-MAGIC_API.len()-1];
-            assert_eq!(auth["outbound"], "fallback");
-            for host in ["accounts.google.com", "oauth2.googleapis.com", GOOGLE_USERINFO] {
-                assert!(auth["domain"].as_array().unwrap().contains(&json!(host)));
-                assert!(!domains.contains(&json!(host)));
+            assert!(!rules[..i].iter().any(|r| r["outbound"] == "fallback" && r.get("domain").is_some()));
+            for unrelated in ["api.openai.com", "api.anthropic.com", "google.com.example.org", "dns.magicdns.ru"] {
+                assert!(!google.matches(unrelated));
             }
-            assert!(!domains.contains(&json!("generativelanguage.googleapis.com")));
             assert!(rules[..i].iter().any(|r| r["inbound"] == "chk-own"));
             assert!(rules[i+2..].iter().any(|r| r["outbound"] == "antigravity"));
             opts.antigravity_magicdns = false;

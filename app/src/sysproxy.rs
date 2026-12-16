@@ -230,11 +230,12 @@ pub fn apply(paths: &CorePaths) -> Result<()> {
     if !applied(&cur) {
         write_atomic(&bp, serde_json::to_string_pretty(&cur)?.as_bytes())?;
     }
+    let st = Settings::load(&paths.settings());
     write(&Conf {
         flags: HOP_PROXY_FLAGS,
         server: String::new(),
         bypass: cur.bypass,
-        pac_url: pac_url(Settings::load(&paths.settings()).proxy_all_google).to_string(),
+        pac_url: pac_url(st.proxy_all_google || st.antigravity_magicdns).to_string(),
     })?;
     if let Err(e) = set_recovery_guard(&bp, true) {
         log(format!("системный прокси: не удалось включить восстановление RunOnce ({e})"));

@@ -174,7 +174,7 @@ unsafe fn reload_form_fields(c: &Ctx, cfg: &UserConfig) {
             (c.preset_gemini, cfg.presets.gemini),
             (c.preset_dev, cfg.presets.dev_ai),
             (c.preset_design, cfg.presets.design),
-            (c.proxy_all_google, cfg.proxy_all_google),
+            (c.proxy_all_google, cfg.proxy_all_google || cfg.antigravity_magicdns),
             (c.magicdns, cfg.antigravity_magicdns),
             (c.chk_anthropic, cfg.check_targets.anthropic),
             (c.chk_openai, cfg.check_targets.openai),
@@ -683,13 +683,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 c.proxy_all_google = checkbox(
                     hwnd,
                     "Все сервисы Google через Hop",
-                    current.proxy_all_google,
+                    current.proxy_all_google || current.antigravity_magicdns,
                     (16, 230, 242, 20),
                     ID_PROXY_ALL_GOOGLE,
                 );
                 c.magicdns = checkbox(
                     hwnd,
-                    "Antigravity через MagicDNS",
+                    "Google через MagicDNS",
                     current.antigravity_magicdns,
                     (266, 230, 238, 20),
                     ID_MAGICDNS,
@@ -890,6 +890,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 };
                 if saving {
                     return LRESULT(0);
+                }
+                // MagicDNS использует все правила Google. При снятии общего
+                // флажка отключаем и зависимую настройку.
+                if id == ID_MAGICDNS && is_checked(magicdns_h) {
+                    SendMessageW(proxy_all_google_h, BM_SETCHECK_MSG, Some(WPARAM(1)), None);
+                } else if id == ID_PROXY_ALL_GOOGLE && !is_checked(proxy_all_google_h) {
+                    SendMessageW(magicdns_h, BM_SETCHECK_MSG, Some(WPARAM(0)), None);
                 }
                 if id == ID_CANCEL {
                     let _ = DestroyWindow(hwnd);

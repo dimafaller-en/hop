@@ -191,13 +191,10 @@ fn start_on_with_ports(
                         }
                         let route = |host: &str| {
                             let domains = domains.lock().unwrap();
-                            if magic.load(Ordering::Relaxed) && host == crate::singbox_config::GOOGLE_USERINFO {
-                                return Some(antigravity_p.load(Ordering::Relaxed));
-                            }
                             upstream_port(
                                 host,
                                 &domains,
-                                all_google.load(Ordering::Relaxed),
+                                all_google.load(Ordering::Relaxed) || magic.load(Ordering::Relaxed),
                                 main_p.load(Ordering::Relaxed),
                                 antigravity_p.load(Ordering::Relaxed),
                             )
