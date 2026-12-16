@@ -113,7 +113,7 @@ pub struct Settings {
     pub presets: DomainPresets,
     /// Направлять все известные домены Google через Hop.
     pub proxy_all_google: bool,
-    /// Использовать MagicDNS для Google через локально настроенный резервный TCP-сервер.
+    /// Использовать MagicDNS для Google через собственные выходы UDP и TCP.
     pub antigravity_magicdns: bool,
     /// Дополнительные пользовательские домены (суффиксы), направляемые через прокси.
     pub custom_domains: Vec<String>,
@@ -193,9 +193,9 @@ impl Servers {
     }
 }
 
-pub fn validate_antigravity_magicdns(enabled: bool, has_fallback: bool) -> Result<()> {
-    if enabled && !has_fallback {
-        bail!("Для режима Google через MagicDNS нужен отдельный резервный TCP-сервер");
+pub fn validate_antigravity_magicdns(enabled: bool, has_relay: bool) -> Result<()> {
+    if enabled && !has_relay {
+        bail!("Для режима Google через MagicDNS нужен свой сервер UDP или TCP");
     }
     Ok(())
 }

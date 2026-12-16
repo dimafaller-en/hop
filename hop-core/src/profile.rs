@@ -44,7 +44,7 @@ impl HopProfile {
         settings.custom_domains = normalize_domains(&settings.custom_domains).unwrap_or_default();
         settings.ads_allow = normalize_domains(&settings.ads_allow).unwrap_or_default();
         settings.check_targets = settings.check_targets.normalized();
-        // Режим требует резервного сервера, который хранится только на устройстве.
+        // Не подключать сторонний DNS без локального выбора на другом устройстве.
         settings.antigravity_magicdns = false;
         Self {
             format: PROFILE_FORMAT.to_string(),
@@ -81,7 +81,7 @@ impl HopProfile {
         }
 
         if profile.settings.antigravity_magicdns {
-            bail!("Режим Antigravity через MagicDNS включается только в локальных настройках Hop");
+            bail!("Режим Google через MagicDNS включается только в локальных настройках Hop");
         }
         validate_ports(profile.settings.main_port, profile.settings.antigravity_port)?;
         if !profile.settings.check_targets.any() {

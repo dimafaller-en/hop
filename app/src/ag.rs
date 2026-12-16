@@ -48,7 +48,7 @@ pub fn monitor(core: std::sync::Weak<hop_core::Core>) {
             } else {
                 failures = failures.saturating_add(1);
                 if failures == 2 {
-                    let msg = "Antigravity через MagicDNS не отвечает. Проверьте резервный сервер и MagicDNS.";
+                    let msg = "Antigravity через MagicDNS не отвечает. Проверьте свои серверы UDP и TCP и доступ к MagicDNS.";
                     hop_core::applog::log(msg);
                     crate::toast(msg.into());
                 }

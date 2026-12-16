@@ -381,6 +381,8 @@ pub fn strict_fallback(link: &TcpLink, port: u16, interface: Option<&str>) -> Re
     }))
 }
 
+pub(crate) const MAGIC_SELECTOR: &str = "magic-auto";
+
 fn add_magic_routes(rules: &mut Vec<Value>, domains: &[String], suffixes: &[String]) {
     // Сохраняем TLS клиента. Подмена фиксированного IP не нужна: адреса
     // обычных серверов и шлюзов выбирает сам DNS по каждому имени.
@@ -397,11 +399,10 @@ fn add_magic_routes(rules: &mut Vec<Value>, domains: &[String], suffixes: &[Stri
         "port": 443, "action": "resolve", "server": "ag-magic",
         "strategy": "ipv4_only", "timeout": "6s", "disable_optimistic_cache": true
     }));
-    // Выход к шлюзу и к обычным адресам Google остаётся на своём TCP.
     // Отказ resolve прерывает соединение до общего селектора.
     rules.push(json!({
         "domain": domains, "domain_suffix": suffixes,
-        "port": 443, "outbound": "fallback"
+        "port": 443, "outbound": MAGIC_SELECTOR
     }));
 }
 
@@ -492,6 +493,19 @@ pub fn build(o: &Options) -> Value {
         }));
     }
 
+    if o.antigravity_magicdns {
+        // В отдельной группе не может оказаться сторонний прокси или прямой выход,
+        // даже при ручном выборе прокси для остальных приложений.
+        let relays: Vec<&str> = [ExitKind::OwnUdp, ExitKind::Own].into_iter()
+            .map(ExitKind::tag).filter(|tag| group.contains(tag)).collect();
+        outbounds.push(json!({
+            "type": "selector", "tag": MAGIC_SELECTOR,
+            "outbounds": relays, "default": relays.first(),
+            "interrupt_exist_connections": true
+        }));
+    }
+
+    let google_exit = if o.antigravity_magicdns { MAGIC_SELECTOR } else { "antigravity" };
     if o.proxy_all_google || o.antigravity_magicdns {
         let google = google_domains();
         let domains = include_absolute_dns_names(google.exact.iter().copied().map(str::to_owned));
@@ -511,7 +525,7 @@ pub fn build(o: &Options) -> Value {
         rules.push(json!({
             "domain": domains,
             "domain_suffix": suffixes,
-            "outbound": "antigravity",
+            "outbound": google_exit,
         }));
     } else {
         rules.push(json!({
@@ -536,7 +550,7 @@ pub fn build(o: &Options) -> Value {
             {"ip_cidr":["0.0.0.0/0","::/0"]},
             {"ip_is_private":true,"invert":true}
         ],
-        "outbound":"antigravity"
+        "outbound":google_exit
     }));
     rules.push(json!({ "inbound": "antigravity-client", "outbound": "direct" }));
     rules.push(json!({ "domain_suffix": ANTHROPIC, "outbound": "claude" }));
@@ -545,7 +559,7 @@ pub fn build(o: &Options) -> Value {
     rules.push(json!({
         "domain": exact_hosts,
         "domain_suffix": include_absolute_dns_names(ANTIGRAVITY_SUFFIXES.iter().copied().map(str::to_owned)),
-        "outbound": "antigravity",
+        "outbound": google_exit,
     }));
     if !o.custom_domains.is_empty() {
         rules.push(json!({ "domain_suffix": o.custom_domains, "outbound": "custom" }));
@@ -583,7 +597,7 @@ pub fn build(o: &Options) -> Value {
     if o.antigravity_magicdns {
         dns_val["servers"].as_array_mut().unwrap().push(json!({
             "type": "https", "tag": "ag-magic", "server": "dns.magicdns.ru",
-            "path": "/dns-query", "detour": "fallback",
+            "path": "/dns-query", "detour": MAGIC_SELECTOR,
             "tls": {"enabled": true, "server_name": "dns.magicdns.ru"}
         }));
     }
@@ -720,9 +734,11 @@ pub fn random_secret() -> String {
 /// Построить конфиг и подставить путь к журналу `paths.sing_box_log()`,
 /// если `logs_dir` отличается от стандартного `<data_dir>/logs`.
 pub fn build_for_paths(o: &Options, paths: &CorePaths) -> Result<Value> {
-    crate::settings::validate_antigravity_magicdns(o.antigravity_magicdns, o.fallback.is_some())?;
-    if o.antigravity_magicdns && o.fallback.is_some_and(|link| link.to_outbound()["tls"]["insecure"] == true) {
-        bail!("Для MagicDNS нужна проверка TLS на резервном сервере.");
+    crate::settings::validate_antigravity_magicdns(o.antigravity_magicdns, o.own.is_some() || o.own_udp.is_some())?;
+    if o.antigravity_magicdns && (o.own.is_some_and(|link| link.to_outbound()["tls"]["insecure"] == true)
+        || o.own_udp.is_some_and(|link| link.pubkeys.is_empty()))
+    {
+        bail!("Для MagicDNS нужна проверка TLS на своих серверах UDP и TCP.");
     }
     if o.fallback.is_some() && [o.main_port, o.antigravity_port, o.proxy_check_port.unwrap_or(1412)]
         .contains(&ExitKind::Fallback.check_port())
@@ -844,13 +860,13 @@ mod tests {
             };
             let cfg = build(&opts);
             let servers = &cfg["dns"]["servers"];
-            assert_eq!(servers.as_array().unwrap().last().unwrap()["detour"], "fallback");
+            assert_eq!(servers.as_array().unwrap().last().unwrap()["detour"], MAGIC_SELECTOR);
             assert_eq!(cfg["dns"]["final"], "doh");
             let rules = cfg["route"]["rules"].as_array().unwrap();
             let i = rules.iter().position(|r| r["server"] == "ag-magic").unwrap();
             assert_eq!(rules[i]["action"], "resolve");
             assert_eq!(rules[i]["port"], 443);
-            assert_eq!(rules[i+1]["outbound"], "fallback");
+            assert_eq!(rules[i+1]["outbound"], MAGIC_SELECTOR);
             assert_eq!(rules[i+1]["domain"], rules[i]["domain"]);
             assert_eq!(rules[i+1]["domain_suffix"], rules[i]["domain_suffix"]);
             let google = google_domains();
@@ -868,10 +884,37 @@ mod tests {
                 assert!(!google.matches(unrelated));
             }
             assert!(rules[..i].iter().any(|r| r["inbound"] == "chk-own"));
-            assert!(rules[i+2..].iter().any(|r| r["outbound"] == "antigravity"));
+            assert!(rules[i+2..].iter().any(|r| r["outbound"] == MAGIC_SELECTOR));
             opts.antigravity_magicdns = false;
             assert!(!build(&opts).to_string().contains("ag-magic"));
         }
+    }
+
+    #[test]
+    fn magic_selector_never_uses_external_proxy_or_legacy_reserve() {
+        let tcp = link();
+        let udp = crate::hy2::parse("hy2://pw@192.0.2.1:443?sni=example.org&pubkey-sha256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D").unwrap();
+        let proxy = ProxyLink::parse("socks5://127.0.0.1:18888").unwrap();
+        let mut opts = Options {
+            own: Some(&tcp), own_udp: Some(&udp), proxy: Some(&proxy), fallback: Some(&tcp),
+            antigravity_magicdns: true, default_exit: Some(ExitKind::Proxy), ..base_opts()
+        };
+        for (has_udp, has_tcp, members) in [
+            (true, true, json!(["own-udp", "own"])), (true, false, json!(["own-udp"])),
+            (false, true, json!(["own"]))
+        ] {
+            opts.own = has_tcp.then_some(&tcp);
+            opts.own_udp = has_udp.then_some(&udp);
+            let c = build(&opts);
+            let g = find(&c, "outbounds", MAGIC_SELECTOR).unwrap();
+            assert_eq!(g["default"], members[0]);
+            assert_eq!(g["outbounds"], members);
+            assert_eq!(g["interrupt_exist_connections"], true);
+            assert!(!SELECTORS.contains(&MAGIC_SELECTOR));
+            assert_eq!(find(&c, "outbounds", "codex").unwrap()["default"], "proxy");
+        }
+        opts.antigravity_magicdns = false;
+        assert!(!build(&opts).to_string().contains(MAGIC_SELECTOR));
     }
 
     #[test]

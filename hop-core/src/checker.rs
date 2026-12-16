@@ -523,6 +523,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
         recovering = false;
 
         if reapply {
+            shared.net_gen.fetch_add(1, Ordering::SeqCst);
             let _g = shared.switch_lock.lock().unwrap();
             if let Some(cur) = shared.state.snapshot().current {
                 let mut ok = false;
@@ -666,7 +667,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>) {
             }
         }
 
-        if fast_confirm_once || has_fallback {
+        if fast_confirm_once || has_fallback || (has_own && has_udp) {
             fast_confirm_once = false;
             let configured_count =
                 usize::from(has_own) + usize::from(has_udp) + usize::from(has_proxy) + usize::from(has_fallback);

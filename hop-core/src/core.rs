@@ -168,6 +168,7 @@ pub struct Core {
     sni: Mutex<Option<SniServer>>,
     tx: Sender<Msg>,
     checker: Mutex<Option<JoinHandle<()>>>,
+    magic: Mutex<Option<crate::magic::Worker>>,
     updater: Mutex<Option<updater::UpdaterHandle>>,
     ads: Mutex<Option<AdsHandle>>,
 }
@@ -518,8 +519,10 @@ impl Core {
         let _ = shared.supervisor.set(supervisor.clone());
         let updater_handle = updater::spawn(shared.clone());
         let ads_handle = ads::spawn(shared.clone());
+        let magic = crate::magic::Worker::start(shared.clone());
         Ok(Core {
             shared,
+            magic: Mutex::new(Some(magic)),
             supervisor,
             pac: Mutex::new(pac),
             sni: Mutex::new(sni_srv),
@@ -657,7 +660,7 @@ impl Core {
             new_servers.fallback = old_servers.fallback.clone();
         }
         let fallback = parse_fallback(&new_servers);
-        validate_antigravity_magicdns(input.antigravity_magicdns, fallback.is_some())?;
+        validate_antigravity_magicdns(input.antigravity_magicdns, own_parsed.is_some() || udp_parsed.is_some())?;
         let next_exit = match cur_exit {
             ExitSetting::Own if own_parsed.is_none() => ExitSetting::Auto,
             ExitSetting::OwnUdp if udp_parsed.is_none() => ExitSetting::Auto,
@@ -1146,6 +1149,9 @@ impl Core {
             u.signal_stop();
         }
         let _ = self.tx.send(Msg::Stop);
+        if let Some(magic) = self.magic.lock().unwrap().take() {
+            magic.stop();
+        }
         if let Some(h) = self.checker.lock().unwrap().take() {
             let _ = h.join();
         }
@@ -1416,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn magicdns_without_fallback_is_rejected_without_writes_and_can_be_disabled() {
+    fn magicdns_without_relays_is_rejected_without_writes_and_can_be_disabled() {
         let dir = temp_dir("magicdns");
         let paths = CorePaths::with_data_and_bin(&dir, "nonexistent-sing-box-bin");
         let settings = Settings::default();
@@ -1427,7 +1433,7 @@ mod tests {
         let mut input = core.current_config();
         input.antigravity_magicdns = true;
         let err = core.save_config(input).unwrap_err();
-        assert!(err.to_string().contains("резервный TCP-сервер"));
+        assert!(err.to_string().contains("свой сервер UDP или TCP"));
         assert_eq!(fs::read(paths.settings()).unwrap(), previous_settings);
         assert!(!paths.servers().exists());
         assert!(!paths.sing_box_config().exists());

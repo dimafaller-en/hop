@@ -1003,7 +1003,7 @@ mod linux_exec {
 
             validate_antigravity_magicdns(
                 existing_settings.antigravity_magicdns,
-                fallback_parsed.is_some() && (tcp_parsed.is_some() || udp_parsed.is_some()),
+                tcp_parsed.is_some() || udp_parsed.is_some(),
             )?;
             let mut settings = existing_settings;
             settings.main_port = args.main_port;

@@ -88,7 +88,7 @@ fn generated_config_passes_singbox_check() {
         ("proxy-socks5-with-own", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], false, false, false),
         ("dns-in-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, true, false),
         ("dns-in-no-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, false, false),
-        ("magicdns-with-dns-in", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, true, true),
+        ("magicdns-with-dns-in", Some(&own_r), Some(&udp), None, Some(ExitKind::Own), &custom[..], true, true, true),
         ("magicdns-without-dns-in", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], false, false, true),
     ];
 
@@ -97,7 +97,7 @@ fn generated_config_passes_singbox_check() {
             own: o,
             own_udp: u,
             proxy: p,
-            fallback: (dns_redirect || antigravity_magicdns).then_some(&own_ws),
+            fallback: (dns_redirect && !antigravity_magicdns).then_some(&own_ws),
             proxy_check_port: None,
             default_exit: def,
             secret: "abc",

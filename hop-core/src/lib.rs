@@ -7,6 +7,7 @@ pub mod checker;
 pub mod core;
 pub mod diag;
 pub mod hy2;
+mod magic;
 pub mod pac;
 pub mod paths;
 pub mod profile;
