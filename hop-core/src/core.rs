@@ -19,8 +19,8 @@ use crate::paths::CorePaths;
 use crate::profile::{HopProfile, ImportOutcome};
 use crate::proxy_link::{DetectedProxy, ProxyLink};
 use crate::settings::{
-    CheckTargets, DomainPresets, ExitSetting, OwnServer, Servers, Settings,
-    ensure_private_hop_dir, normalize_domains, validate_antigravity_magicdns, validate_ports,
+    CheckTargets, DomainPresets, ExitSetting, OwnServer, Servers, Settings, SmartDns,
+    ensure_private_hop_dir, normalize_domains, validate_ports,
 };
 use crate::singbox_config::{self, LOCAL_IP, Options, PORT_CLASH};
 use crate::sni::{self, SniServer};
@@ -75,7 +75,7 @@ pub struct UserConfig {
     pub proxy_link: String,
     pub presets: DomainPresets,
     pub proxy_all_google: bool,
-    pub antigravity_magicdns: bool,
+    pub smart_dns: SmartDns,
     pub custom_domains: Vec<String>,
     pub ads_allow: Vec<String>,
     pub check_targets: CheckTargets,
@@ -116,7 +116,7 @@ pub struct Shared {
     /// Актуальный список доменов для SNI-пересыльщика.
     pub custom_domains: Arc<Mutex<Vec<String>>>,
     pub proxy_all_google: Arc<AtomicBool>,
-    pub antigravity_magicdns: Arc<AtomicBool>,
+    pub smart_google: Arc<AtomicBool>,
     /// Актуальный основной порт для SNI-пересыльщика.
     pub sni_main_port: Arc<AtomicU16>,
     /// Актуальный порт Antigravity для SNI-пересыльщика.
@@ -134,7 +134,7 @@ impl Shared {
         &self,
         domains: &[String],
         proxy_all_google: bool,
-        antigravity_magicdns: bool,
+        smart_google: bool,
         main_port: u16,
         antigravity_port: u16,
     ) {
@@ -142,7 +142,7 @@ impl Shared {
         let mut custom_domains = self.custom_domains.lock().unwrap();
         *custom_domains = domains.to_vec();
         self.proxy_all_google.store(proxy_all_google, Ordering::SeqCst);
-        self.antigravity_magicdns.store(antigravity_magicdns, Ordering::SeqCst);
+        self.smart_google.store(smart_google, Ordering::SeqCst);
         self.sni_main_port.store(main_port, Ordering::SeqCst);
         self.sni_antigravity_port.store(antigravity_port, Ordering::SeqCst);
     }
@@ -301,7 +301,7 @@ pub(crate) fn apply_config_locked(shared: &Shared) -> Result<()> {
             antigravity_port: st.antigravity_port,
             custom_domains: &domains,
             proxy_all_google: st.proxy_all_google,
-            antigravity_magicdns: st.antigravity_magicdns,
+            smart_dns: &st.smart_dns,
             ads: ads.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
             dns_in,
             dns_redirect,
@@ -385,7 +385,7 @@ impl Core {
         let domains = settings.effective_domains();
         let custom_domains = Arc::new(Mutex::new(domains.clone()));
         let proxy_all_google = Arc::new(AtomicBool::new(settings.proxy_all_google));
-        let antigravity_magicdns = Arc::new(AtomicBool::new(settings.antigravity_magicdns));
+        let smart_google = Arc::new(AtomicBool::new(settings.smart_dns.active_google()));
         let sni_main_port = Arc::new(AtomicU16::new(settings.main_port));
         let sni_antigravity_port = Arc::new(AtomicU16::new(settings.antigravity_port));
         let (dns_in_up, sni_srv, sni_up) = if platform.supports_dns_sni() {
@@ -395,7 +395,7 @@ impl Core {
                 sni_antigravity_port.clone(),
                 custom_domains.clone(),
                 proxy_all_google.clone(),
-                antigravity_magicdns.clone(),
+                smart_google.clone(),
             );
             let sni_ok = srv.is_some();
             (dns_ok, srv, sni_ok)
@@ -410,7 +410,7 @@ impl Core {
         };
 
         let mut blocked = !has_any;
-        if has_any || settings.antigravity_magicdns {
+        if has_any || settings.smart_dns.enabled {
             let cfg_res = singbox_config::build_for_paths(
                 &Options {
                     own: own.as_ref(),
@@ -425,7 +425,7 @@ impl Core {
                     antigravity_port: settings.antigravity_port,
                     custom_domains: &domains,
                     proxy_all_google: settings.proxy_all_google,
-                    antigravity_magicdns: settings.antigravity_magicdns,
+                    smart_dns: &settings.smart_dns,
                     ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
                     dns_in: dns_in_up,
                     dns_redirect,
@@ -445,12 +445,12 @@ impl Core {
             log("серверы ещё не добавлены — жду настройки пользователя");
         }
 
-        let pac_body = Arc::new(Mutex::new(pac::pac_text_with_magic(
+        let pac_body = Arc::new(Mutex::new(pac::pac_text_with_smart_dns(
             settings.main_port,
             settings.antigravity_port,
             &domains,
             settings.proxy_all_google,
-            settings.antigravity_magicdns,
+            &settings.smart_dns,
         )));
         let ports = supervisor_ports(settings.main_port, settings.antigravity_port);
         let shared = Arc::new(Shared {
@@ -475,7 +475,7 @@ impl Core {
             sni_main_port,
             sni_antigravity_port,
             proxy_all_google,
-            antigravity_magicdns,
+            smart_google,
             supervisor: OnceLock::new(),
             config_gen: AtomicU64::new(1),
             net_gen: AtomicU64::new(1),
@@ -539,7 +539,7 @@ impl Core {
 
     pub fn magic_probe_port(&self) -> Option<u16> {
         let st = self.shared.settings.lock().unwrap();
-        (st.antigravity_magicdns && st.check_targets.antigravity).then_some(st.antigravity_port)
+        (st.smart_dns.active_google() && st.check_targets.antigravity).then_some(st.antigravity_port)
     }
 
     pub fn state(&self) -> &Arc<State> {
@@ -564,7 +564,7 @@ impl Core {
             proxy_link: srv.proxy.map(|s| s.link).unwrap_or_default(),
             presets: st.presets,
             proxy_all_google: st.proxy_all_google,
-            antigravity_magicdns: st.antigravity_magicdns,
+            smart_dns: st.smart_dns,
             custom_domains: st.custom_domains,
             ads_allow: st.ads_allow,
             check_targets: st.check_targets,
@@ -575,6 +575,21 @@ impl Core {
 
     /// Сохранить настройки из окна «Настройки Hop»: серверы, пресеты, свои домены, цели проверки и порты.
     pub fn save_config(&self, input: UserConfig) -> Result<()> {
+        self.save_config_with_profile(input, None)
+    }
+
+    fn save_config_with_profile(&self, input: UserConfig, imported: Option<&Settings>) -> Result<()> {
+        // Do not apply unrelated DNS options before the Smart DNS route and
+        // the selected servers have passed validation.
+        let apply_import = |st: &mut Settings| {
+            if let Some(settings) = imported {
+                st.dns_server.clone_from(&settings.dns_server);
+                st.dns_bootstrap.clone_from(&settings.dns_bootstrap);
+                if settings.check_interval_sec > 0 {
+                    st.check_interval_sec = settings.check_interval_sec;
+                }
+            }
+        };
         let _serial = self.shared.server_lock.lock().unwrap();
         validate_ports(input.main_port, input.antigravity_port)?;
         if !input.check_targets.any() {
@@ -660,7 +675,7 @@ impl Core {
             new_servers.fallback = old_servers.fallback.clone();
         }
         let fallback = parse_fallback(&new_servers);
-        validate_antigravity_magicdns(input.antigravity_magicdns, own_parsed.is_some() || udp_parsed.is_some())?;
+        singbox_config::validate_smart_dns_relays(&input.smart_dns, own_parsed.as_ref(), udp_parsed.as_ref())?;
         let next_exit = match cur_exit {
             ExitSetting::Own if own_parsed.is_none() => ExitSetting::Auto,
             ExitSetting::OwnUdp if udp_parsed.is_none() => ExitSetting::Auto,
@@ -680,11 +695,12 @@ impl Core {
             new_servers.save(&self.shared.paths.servers())?;
             {
                 let mut st = self.shared.settings.lock().unwrap();
+                apply_import(&mut st);
                 st.main_port = input.main_port;
                 st.antigravity_port = input.antigravity_port;
                 st.presets = input.presets;
                 st.proxy_all_google = input.proxy_all_google;
-                st.antigravity_magicdns = input.antigravity_magicdns;
+                st.smart_dns = input.smart_dns.clone();
                 st.custom_domains = input.custom_domains;
                 st.ads_allow = normalized_ads_allow;
                 st.check_targets = input.check_targets;
@@ -695,16 +711,16 @@ impl Core {
             self.shared.update_sni_routing(
                 &effective_domains,
                 input.proxy_all_google,
-                input.antigravity_magicdns,
+                input.smart_dns.active_google(),
                 input.main_port,
                 input.antigravity_port,
             );
-            *self.shared.pac_body.lock().unwrap() = pac::pac_text_with_magic(
+            *self.shared.pac_body.lock().unwrap() = pac::pac_text_with_smart_dns(
                 input.main_port,
                 input.antigravity_port,
                 &effective_domains,
                 input.proxy_all_google,
-                input.antigravity_magicdns,
+                &input.smart_dns,
             );
             self.supervisor
                 .set_ports(supervisor_ports(input.main_port, input.antigravity_port));
@@ -753,6 +769,7 @@ impl Core {
         let (iface, net_sig) = self.shared.platform.network_snapshot();
         let (ads_opt, dns_in, dns_redirect, dns_server, dns_bootstrap) = {
             let mut st = self.shared.settings.lock().unwrap().clone();
+            apply_import(&mut st);
             st.ads_allow = normalized_ads_allow.clone();
             let dns_in = self.shared.dns_in_up.load(Ordering::SeqCst);
             let dns_redirect = dns_in && self.shared.sni_up.load(Ordering::SeqCst);
@@ -777,7 +794,7 @@ impl Core {
                 antigravity_port: input.antigravity_port,
                 custom_domains: &effective_domains,
                 proxy_all_google: input.proxy_all_google,
-                antigravity_magicdns: input.antigravity_magicdns,
+                smart_dns: &input.smart_dns,
                 ads: ads_opt.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())),
                 dns_in,
                 dns_redirect,
@@ -808,11 +825,12 @@ impl Core {
         let saved_exit = {
             let mut st = self.shared.settings.lock().unwrap();
             let prev = st.clone();
+            apply_import(&mut st);
             st.main_port = input.main_port;
             st.antigravity_port = input.antigravity_port;
             st.presets = input.presets;
             st.proxy_all_google = input.proxy_all_google;
-            st.antigravity_magicdns = input.antigravity_magicdns;
+            st.smart_dns = input.smart_dns.clone();
             st.custom_domains = input.custom_domains;
             st.ads_allow = normalized_ads_allow;
             st.check_targets = input.check_targets;
@@ -833,16 +851,16 @@ impl Core {
         self.shared.update_sni_routing(
             &effective_domains,
             input.proxy_all_google,
-            input.antigravity_magicdns,
+            input.smart_dns.active_google(),
             input.main_port,
             input.antigravity_port,
         );
-        *self.shared.pac_body.lock().unwrap() = pac::pac_text_with_magic(
+        *self.shared.pac_body.lock().unwrap() = pac::pac_text_with_smart_dns(
             input.main_port,
             input.antigravity_port,
             &effective_domains,
             input.proxy_all_google,
-            input.antigravity_magicdns,
+            &input.smart_dns,
         );
         {
             let mut cur = self.shared.bound_iface.lock().unwrap();
@@ -926,30 +944,20 @@ impl Core {
         let has_any_server =
             !own_link.trim().is_empty() || !udp_link.trim().is_empty() || !proxy_link.trim().is_empty();
 
-        {
-            let mut st = self.shared.settings.lock().unwrap();
-            st.dns_server = profile.settings.dns_server.clone();
-            st.dns_bootstrap = profile.settings.dns_bootstrap.clone();
-            if profile.settings.check_interval_sec > 0 {
-                st.check_interval_sec = profile.settings.check_interval_sec;
-            }
-            st.save(&self.shared.paths.settings())?;
-        }
-
         let cfg = UserConfig {
             own_link,
             udp_link,
             proxy_link,
             presets: profile.settings.presets,
             proxy_all_google: profile.settings.proxy_all_google,
-            antigravity_magicdns: profile.settings.antigravity_magicdns,
-            custom_domains: profile.settings.custom_domains,
-            ads_allow: profile.settings.ads_allow,
+            smart_dns: profile.settings.smart_dns.clone(),
+            custom_domains: profile.settings.custom_domains.clone(),
+            ads_allow: profile.settings.ads_allow.clone(),
             check_targets: profile.settings.check_targets,
             main_port: profile.settings.main_port,
             antigravity_port: profile.settings.antigravity_port,
         };
-        self.save_config(cfg)?;
+        self.save_config_with_profile(cfg, Some(&profile.settings))?;
 
         if profile.settings.ads_block != self.ads_block_enabled() {
             let _ = self.set_ads_block(profile.settings.ads_block);
@@ -1431,28 +1439,35 @@ mod tests {
         let platform = MockPlatform::new();
         let core = Core::start(paths.clone(), platform.clone()).unwrap();
         let mut input = core.current_config();
-        input.antigravity_magicdns = true;
+        input.smart_dns.enabled = true;
         let err = core.save_config(input).unwrap_err();
         assert!(err.to_string().contains("свой сервер UDP или TCP"));
         assert_eq!(fs::read(paths.settings()).unwrap(), previous_settings);
         assert!(!paths.servers().exists());
         assert!(!paths.sing_box_config().exists());
-        assert!(!core.current_config().antigravity_magicdns);
+        assert!(!core.current_config().smart_dns.enabled);
+        let mut bad = core.export_profile(false);
+        bad.settings.smart_dns.enabled = true;
+        bad.settings.dns_server = Some("unexpected.example".into());
+        bad.settings.check_interval_sec = 3600;
+        assert!(core.import_profile_str(&bad.to_json_pretty().unwrap()).is_err());
+        assert_eq!(fs::read(paths.settings()).unwrap(), previous_settings);
+        assert_eq!(core.shared.settings.lock().unwrap().dns_server, None);
         assert_eq!(platform.controller.restart_calls.load(Ordering::SeqCst), 0);
         core.shutdown();
         drop(core);
 
-        Settings { antigravity_magicdns: true, ..settings }
+        Settings { smart_dns: SmartDns { enabled: true, ..Default::default() }, ..settings }
             .save(&paths.settings())
             .unwrap();
         let core = Core::start(paths.clone(), platform.clone()).unwrap();
         assert_eq!(*platform.start_blocked.lock().unwrap(), Some(true));
         let mut input = core.current_config();
-        assert!(input.antigravity_magicdns);
-        input.antigravity_magicdns = false;
+        assert!(input.smart_dns.enabled);
+        input.smart_dns.enabled = false;
         core.save_config(input).unwrap();
-        assert!(!Settings::load(&paths.settings()).antigravity_magicdns);
-        assert!(!core.shared.antigravity_magicdns.load(Ordering::SeqCst));
+        assert!(!Settings::load(&paths.settings()).smart_dns.enabled);
+        assert!(!core.shared.smart_google.load(Ordering::SeqCst));
         assert!(core.snapshot().config_error.is_none());
         core.shutdown();
         let _ = fs::remove_dir_all(&dir);

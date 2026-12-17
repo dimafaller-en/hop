@@ -20,7 +20,9 @@ use winreg::types::ToRegValue;
 
 use hop_core::CorePaths;
 use hop_core::applog::log;
-use hop_core::pac::{PORT_PAC, pac_url};
+use hop_core::pac::{PORT_PAC, is_hop_pac_url, settings_pac_url};
+#[cfg(test)]
+use hop_core::pac::pac_url;
 use hop_core::settings::{Settings, write_atomic};
 
 const BACKUP_NAME: &str = "sysproxy-backup.json";
@@ -71,7 +73,7 @@ pub fn restore_target(backup: Option<&Conf>, main_port: u16) -> Conf {
 }
 
 fn is_ours(c: &Conf) -> bool {
-    c.pac_url == pac_url(false) || c.pac_url == pac_url(true)
+    is_hop_pac_url(&c.pac_url)
 }
 
 fn applied(c: &Conf) -> bool {
@@ -235,7 +237,7 @@ pub fn apply(paths: &CorePaths) -> Result<()> {
         flags: HOP_PROXY_FLAGS,
         server: String::new(),
         bypass: cur.bypass,
-        pac_url: pac_url(st.proxy_all_google || st.antigravity_magicdns).to_string(),
+        pac_url: settings_pac_url(&st),
     })?;
     if let Err(e) = set_recovery_guard(&bp, true) {
         log(format!("системный прокси: не удалось включить восстановление RunOnce ({e})"));

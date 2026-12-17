@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use hop_core::settings::{ExitSetting, Servers, Settings};
+use hop_core::settings::{ExitSetting, Servers, Settings, SmartDns};
 use hop_core::singbox_config::{DEFAULT_ANTIGRAVITY_PORT, DEFAULT_MAIN_PORT};
 use hop_core::state::Level;
 use serde::Serialize;
@@ -54,12 +54,20 @@ pub enum EnvShell {
     Fish,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SmartDnsAction {
+    Status,
+    Enable(SmartDns),
+    Disable,
+}
+
 /// Разобранная команда CLI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Tui { standalone: bool },
     Daemon,
     Setup(SetupArgs),
+    SmartDns(SmartDnsAction),
     Status { json: bool },
     Start,
     Stop,
@@ -74,7 +82,7 @@ pub enum Command {
     Run { ag: bool, cmd: Vec<String> },
     Antigravity { cli: bool, args: Vec<String> },
     Export { path: PathBuf, no_servers: bool },
-    Import { path: PathBuf },
+    Import { path: PathBuf, allow_custom_dns: bool },
     InstallDesktop,
     Version,
     Help,
@@ -100,6 +108,7 @@ where
             Ok(Command::Daemon)
         }
         "setup" => parse_setup(it),
+        "smart-dns" => parse_smart_dns(it),
         "status" => parse_status(it),
         "start" => {
             ensure_no_extra(it, "start")?;
@@ -353,22 +362,60 @@ fn parse_export(it: impl Iterator<Item = String>) -> Result<Command> {
     Ok(Command::Export { path, no_servers })
 }
 
-fn parse_import(mut it: impl Iterator<Item = String>) -> Result<Command> {
-    let Some(arg) = it.next() else {
-        bail!("укажите путь к файлу .hop, например: `hop import hop-config.hop`");
+fn parse_smart_dns(mut it: impl Iterator<Item = String>) -> Result<Command> {
+    let action = match it.next().as_deref() {
+        None => SmartDnsAction::Status,
+        Some("-h" | "--help") => return Ok(Command::Help),
+        Some("off") => match it.next().as_deref() {
+            None => SmartDnsAction::Disable,
+            Some("-h" | "--help") => return Ok(Command::Help),
+            Some(_) => bail!("Команда hop smart-dns off не принимает параметров"),
+        },
+        Some("on") => {
+            let mut dns = SmartDns {
+                enabled: true,
+                custom_url: None,
+                google: false,
+                openai: false,
+                claude: false,
+            };
+            while let Some(arg) = it.next() {
+                let (flag, inline) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
+                match flag {
+                    "--doh" => dns.custom_url = Some(take_opt_val(flag, inline, &mut it)?),
+                    "--google" if inline.is_none() => dns.google = true,
+                    "--openai" if inline.is_none() => dns.openai = true,
+                    "--claude" if inline.is_none() => dns.claude = true,
+                    "-h" | "--help" => return Ok(Command::Help),
+                    _ => bail!("Неизвестный параметр для hop smart-dns on"),
+                }
+            }
+            dns.validate()?;
+            SmartDnsAction::Enable(dns)
+        }
+        Some(_) => bail!("Используйте hop smart-dns с действием on или off"),
     };
-    if matches!(arg.as_str(), "-h" | "--help") {
-        return Ok(Command::Help);
+    Ok(Command::SmartDns(action))
+}
+
+fn parse_import(it: impl Iterator<Item = String>) -> Result<Command> {
+    let mut path = None;
+    let mut allow_custom_dns = false;
+    for arg in it {
+        match arg.as_str() {
+            "--allow-custom-dns" => allow_custom_dns = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            s if s.starts_with('-') => bail!("неизвестный флаг для команды import: «{s}»"),
+            _ if arg.trim().is_empty() => bail!("путь к файлу профиля не может быть пустым"),
+            _ if path.is_some() => bail!("команда import принимает только один путь"),
+            _ => path = Some(PathBuf::from(arg)),
+        }
     }
-    if arg.starts_with('-') {
-        bail!("неизвестный флаг для `import`: «{arg}»");
-    }
-    if arg.trim().is_empty() {
-        bail!("путь к файлу профиля не может быть пустым");
-    }
-    ensure_no_extra(it, "import")?;
     Ok(Command::Import {
-        path: PathBuf::from(arg),
+        path: path.context("Укажите путь к файлу .hop")?,
+        allow_custom_dns,
     })
 }
 
@@ -381,6 +428,9 @@ pub fn help_text() -> String {
            hop tui [--standalone]    Запустить TUI (--standalone: локально без демона)\n  \
            hop daemon                Запустить фоновый демон (Unix-сокет + sing-box)\n  \
            hop setup [опции]         Настроить серверы и конфиг (интерактивно без флагов ссылок)\n  \
+           hop smart-dns             Показать настройки Smart DNS\n  \
+           hop smart-dns on [--doh URL] [--google] [--openai] [--claude]\n  \
+           hop smart-dns off         Выключить Smart DNS\n  \
            hop status [--json]       Показать состояние, адреса прокси, сервисы и sysproxy\n  \
            hop start|stop|restart    Управление фоновой службой\n  \
            hop enable|disable        Включить/выключить автозапуск systemd --user\n  \
@@ -392,10 +442,15 @@ pub fn help_text() -> String {
            hop run [--ag] [--] <cmd...>  Запустить команду с переменными прокси Hop\n  \
            hop antigravity [--cli] [args...]  Запустить Antigravity IDE или CLI (agy)\n  \
            hop export <файл.hop> [--no-servers]  Экспортировать профиль .hop\n  \
-           hop import <файл.hop>     Импортировать профиль .hop\n  \
+           hop import <файл.hop> [--allow-custom-dns]  Импортировать профиль .hop\n  \
            hop install-desktop       Установить hop.desktop и вывести подсказку Hyprland/Omarchy\n  \
            hop -V, --version         Показать версию\n  \
            hop -h, --help            Показать эту справку\n\n\
+         Smart DNS использует MagicDNS или HTTPS-адрес из --doh.\n\
+         Выберите сервисы. --google включает и вход в аккаунт Google для YouTube.\n\
+         Остальные DNS-запросы YouTube идут обычным путём.\n\
+         --allow-custom-dns разрешает сторонний Smart DNS из профиля .hop.\n\
+\n\
          Опции `hop setup`:\n  \
            --udp LINK        Ссылка hysteria2://... или hy2://...\n  \
            --tcp LINK        Ссылка vless://... или trojan://...\n  \
@@ -779,16 +834,17 @@ mod linux_exec {
     use hop_core::profile::HopProfile;
     use hop_core::proxy_link::ProxyLink;
     use hop_core::settings::{
-        ExitSetting, OwnServer, Servers, Settings, parse_custom_domains,
-        validate_antigravity_magicdns, validate_ports,
+        ExitSetting, OwnServer, Servers, Settings, parse_custom_domains, validate_ports,
+        validate_smart_dns,
     };
     use hop_core::singbox_config::{self, Options};
     use hop_core::state::ExitKind;
     use hop_core::trojan::TcpLink;
 
     use super::{
-        Command, CopyTarget, EnvShell, SetupArgs, build_status_report, format_status_human,
-        help_text, hyprland_windowrule_hint, render_desktop_entry, render_env, resolve_data_home,
+        Command, CopyTarget, EnvShell, SetupArgs, SmartDnsAction, build_status_report,
+        format_status_human, help_text, hyprland_windowrule_hint, render_desktop_entry, render_env,
+        resolve_data_home,
     };
     use crate::clipboard::{self, ClipboardOutcome};
     use crate::ipc::unix::send_request;
@@ -810,6 +866,7 @@ mod linux_exec {
             Command::Daemon => crate::daemon::run(),
             Command::Tui { standalone } => crate::tui::run(standalone),
             Command::Setup(args) => cmd_setup(args),
+            Command::SmartDns(action) => cmd_smart_dns(action),
             Command::Status { json } => cmd_status(json),
             Command::Start => cmd_service_action("start"),
             Command::Stop => cmd_service_action("stop"),
@@ -824,7 +881,10 @@ mod linux_exec {
             Command::Run { ag, cmd } => cmd_run(ag, cmd),
             Command::Antigravity { cli, args } => cmd_antigravity(cli, args),
             Command::Export { path, no_servers } => cmd_export(&path, no_servers),
-            Command::Import { path } => cmd_import(&path),
+            Command::Import {
+                path,
+                allow_custom_dns,
+            } => cmd_import(&path, allow_custom_dns),
             Command::InstallDesktop => cmd_install_desktop(),
         }
     }
@@ -967,7 +1027,7 @@ mod linux_exec {
                 proxy_link: proxy_raw,
                 presets: existing_settings.presets,
                 proxy_all_google: existing_settings.proxy_all_google,
-                antigravity_magicdns: existing_settings.antigravity_magicdns,
+                smart_dns: existing_settings.smart_dns,
                 custom_domains,
                 ads_allow: existing_settings.ads_allow,
                 check_targets: existing_settings.check_targets,
@@ -1001,8 +1061,8 @@ mod linux_exec {
                 .as_ref()
                 .and_then(|s| TcpLink::parse(&s.link).ok());
 
-            validate_antigravity_magicdns(
-                existing_settings.antigravity_magicdns,
+            validate_smart_dns(
+                &existing_settings.smart_dns,
                 tcp_parsed.is_some() || udp_parsed.is_some(),
             )?;
             let mut settings = existing_settings;
@@ -1048,7 +1108,7 @@ mod linux_exec {
                         main_port: settings.main_port,
                         antigravity_port: settings.antigravity_port,
                         proxy_all_google: settings.proxy_all_google,
-                        antigravity_magicdns: settings.antigravity_magicdns,
+                        smart_dns: &settings.smart_dns,
                         custom_domains: &effective_domains,
                         ads: None,
                         dns_in: false,
@@ -1198,7 +1258,7 @@ mod linux_exec {
         let core_paths = paths.to_core(PathBuf::from("sing-box"));
         let settings = Settings::load(&core_paths.settings());
         let servers = Servers::load(&core_paths.servers());
-        let secrets = RedactSecrets::from_runtime(&servers, "");
+        let secrets = RedactSecrets::from_runtime(&servers, "").with_smart_dns(&settings.smart_dns);
         let ports = check_ports(settings.main_port, settings.antigravity_port, 1412);
         let stderr_errs = collect_singbox_stderr_errors(&core_paths.sing_box_stderr_log());
         let log_errs = collect_singbox_log_errors(&core_paths.sing_box_log());
@@ -1438,6 +1498,67 @@ mod linux_exec {
         }
     }
 
+    fn cmd_smart_dns(action: SmartDnsAction) -> Result<()> {
+        let paths = LinuxPaths::resolve()?;
+        let sock = paths.socket_path();
+        let core_paths = paths.to_core(PathBuf::from("sing-box"));
+        let connected = UnixStream::connect(&sock).is_ok();
+
+        let config = match action {
+            SmartDnsAction::Status => {
+                let dns = if connected {
+                    match send_request(&sock, &Request::GetState)? {
+                        Response::State(state) => state.config.smart_dns,
+                        Response::Error(e) => bail!("{e}"),
+                        _ => bail!("Не удалось прочитать настройки Smart DNS"),
+                    }
+                } else {
+                    Settings::load(&core_paths.settings()).smart_dns
+                };
+                println!("Smart DNS {}", if dns.enabled { "включён" } else { "выключен" });
+                let provider = if dns.custom_url.is_some() {
+                    "свой HTTPS DNS"
+                } else {
+                    "MagicDNS"
+                };
+                println!("Провайдер — {provider}");
+                for (label, selected) in [
+                    ("Google (вход и сервисы, кроме YouTube)", dns.google),
+                    ("OpenAI и ChatGPT", dns.openai),
+                    ("Claude", dns.claude),
+                ] {
+                    println!("{} — {}", label, if selected { "да" } else { "нет" });
+                }
+                return Ok(());
+            }
+            SmartDnsAction::Enable(dns) => Some(dns),
+            SmartDnsAction::Disable => None,
+        };
+        if connected {
+            match send_request(&sock, &Request::SetSmartDns { config })? {
+                Response::Ok => println!("Настройки Smart DNS применены."),
+                Response::Error(e) => bail!("{e}"),
+                _ => bail!("Не удалось применить настройки Smart DNS"),
+            }
+        } else {
+            let mut settings = Settings::load(&core_paths.settings());
+            match config {
+                Some(dns) => {
+                    let servers = Servers::load(&core_paths.servers());
+                    let tcp = servers.own.as_ref().map(|s| TcpLink::parse(&s.link)).transpose()?;
+                    let udp = servers.own_udp.as_ref().map(|s| hy2::parse(&s.link)).transpose()?;
+                    singbox_config::validate_smart_dns_relays(&dns, tcp.as_ref(), udp.as_ref())?;
+                    settings.smart_dns = dns;
+                }
+                None => settings.smart_dns.enabled = false,
+            }
+            fs::create_dir_all(&core_paths.config_dir)?;
+            settings.save(&core_paths.settings())?;
+            println!("Настройки Smart DNS сохранены и вступят в силу при запуске Hop.");
+        }
+        Ok(())
+    }
+
     fn cmd_export(path: &Path, no_servers: bool) -> Result<()> {
         let target = expand_user_path(&path.to_string_lossy());
         let include_servers = !no_servers;
@@ -1466,15 +1587,17 @@ mod linux_exec {
         Ok(())
     }
 
-    fn cmd_import(path: &Path) -> Result<()> {
+    fn cmd_import(path: &Path, allow_custom_dns: bool) -> Result<()> {
         let source = expand_user_path(&path.to_string_lossy());
         let profile = HopProfile::read_from_file(&source)?;
+        crate::ipc::require_custom_dns_consent(&profile.settings.smart_dns, allow_custom_dns)
+            .context("Сторонний DNS в профиле. Для доверенного профиля повторите импорт с --allow-custom-dns.")?;
         let json = profile.to_json_pretty()?;
 
         let paths = LinuxPaths::resolve()?;
         let sock = paths.socket_path();
         if UnixStream::connect(&sock).is_ok() {
-            match send_request(&sock, &Request::ImportProfile { json })? {
+            match send_request(&sock, &Request::ImportProfile { json, allow_custom_dns })? {
                 Response::ProfileImported {
                     servers_imported,
                     has_any_server,
@@ -1557,7 +1680,12 @@ mod linux_exec {
         }
         st.presets = profile.settings.presets;
         st.proxy_all_google = profile.settings.proxy_all_google;
-        st.antigravity_magicdns = profile.settings.antigravity_magicdns;
+        singbox_config::validate_smart_dns_relays(
+            &profile.settings.smart_dns,
+            own_parsed.as_ref(),
+            udp_parsed.as_ref(),
+        )?;
+        st.smart_dns = profile.settings.smart_dns;
         st.custom_domains = profile.settings.custom_domains;
         st.ads_allow = profile.settings.ads_allow;
         st.check_targets = profile.settings.check_targets;
@@ -1600,7 +1728,7 @@ mod linux_exec {
                         main_port: st.main_port,
                         antigravity_port: st.antigravity_port,
                         proxy_all_google: st.proxy_all_google,
-                        antigravity_magicdns: st.antigravity_magicdns,
+                        smart_dns: &st.smart_dns,
                         custom_domains: &effective_domains,
                         ads: None,
                         dns_in: false,
@@ -1666,6 +1794,42 @@ mod tests {
     use super::*;
     use crate::ipc::{ProcStatusDto, SnapshotDto, UserConfigDto};
     use hop_core::settings::{CheckTargets, DomainPresets};
+
+    #[test]
+    fn parses_smart_dns_provider_and_services() {
+        assert_eq!(parse_args(["smart-dns"]).unwrap(), Command::SmartDns(SmartDnsAction::Status));
+        assert_eq!(
+            parse_args(["smart-dns", "off"]).unwrap(),
+            Command::SmartDns(SmartDnsAction::Disable),
+        );
+        assert_eq!(parse_args(["smart-dns", "off", "--help"]).unwrap(), Command::Help);
+        assert_eq!(
+            parse_args(["smart-dns", "on", "--google"]).unwrap(),
+            Command::SmartDns(SmartDnsAction::Enable(SmartDns { enabled: true, ..SmartDns::default() })),
+        );
+        assert_eq!(
+            parse_args(["smart-dns", "on", "--doh=https://dns.example/dns-query", "--openai", "--claude"]).unwrap(),
+            Command::SmartDns(SmartDnsAction::Enable(SmartDns {
+                enabled: true,
+                custom_url: Some("https://dns.example/dns-query".into()),
+                google: false,
+                openai: true,
+                claude: true,
+            })),
+        );
+        assert!(parse_args(["smart-dns", "on"]).is_err());
+        assert!(parse_args(["smart-dns", "on", "--youtube"]).is_err());
+        assert!(parse_args(["smart-dns", "on", "--doh", "http://dns.example/query", "--google"]).is_err());
+    }
+
+    #[test]
+    fn parses_consent_to_import_custom_dns() {
+        assert_eq!(
+            parse_args(["import", "--allow-custom-dns", "shared.hop"]).unwrap(),
+            Command::Import { path: PathBuf::from("shared.hop"), allow_custom_dns: true },
+        );
+    }
+
 
     #[test]
     fn parses_all_cli_commands_and_flags() {
@@ -1814,6 +1978,7 @@ mod tests {
             parse_args(["import", "/tmp/my.hop"]).unwrap(),
             Command::Import {
                 path: PathBuf::from("/tmp/my.hop"),
+                allow_custom_dns: false,
             }
         );
         assert_eq!(parse_args(["export", "--help"]).unwrap(), Command::Help);
@@ -1902,7 +2067,7 @@ mod tests {
                 proxy_link: String::new(),
                 presets: DomainPresets::default(),
                 proxy_all_google: false,
-                antigravity_magicdns: false,
+                smart_dns: SmartDns::default(),
                 custom_domains: vec![],
                 ads_allow: vec![],
                 check_targets: CheckTargets::default(),

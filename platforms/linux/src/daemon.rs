@@ -146,6 +146,7 @@ struct DaemonCtx {
     service_mode: ServiceMode,
     service_enabled: bool,
     subscribers: Mutex<Vec<UnixStream>>,
+    config_requests: Mutex<()>,
     shutdown: AtomicBool,
     signal_pipe: SignalPipe,
 }
@@ -220,6 +221,7 @@ pub fn run() -> Result<()> {
         service_mode,
         service_enabled,
         subscribers: Mutex::new(Vec::new()),
+        config_requests: Mutex::new(()),
         shutdown: AtomicBool::new(false),
         signal_pipe,
     });
@@ -345,6 +347,12 @@ fn handle_client(mut stream: UnixStream, ctx: &DaemonCtx) {
 }
 
 fn dispatch_request(req: Request, ctx: &DaemonCtx) -> Response {
+    // Smart DNS reads the current configuration before changing one field.
+    let _config_guard = matches!(
+        &req,
+        Request::SaveConfig(_) | Request::SetSmartDns { .. } | Request::ImportProfile { .. }
+    )
+    .then(|| ctx.config_requests.lock().unwrap());
     match req {
         Request::GetState => Response::State(ctx.build_state(&ctx.core.snapshot())),
         Request::Subscribe => unreachable!(),
@@ -359,6 +367,20 @@ fn dispatch_request(req: Request, ctx: &DaemonCtx) -> Response {
             }
             Err(e) => Response::Error(e.to_string()),
         },
+        Request::SetSmartDns { config } => {
+            let mut cfg = ctx.core.current_config();
+            match config {
+                Some(dns) => cfg.smart_dns = dns,
+                None => cfg.smart_dns.enabled = false,
+            }
+            match ctx.core.save_config(cfg) {
+                Ok(()) => {
+                    sync_proxy_env(ctx);
+                    Response::Ok
+                }
+                Err(e) => Response::Error(e.to_string()),
+            }
+        }
         Request::CheckNow => {
             ctx.core.check_now();
             Response::Ok
@@ -384,21 +406,37 @@ fn dispatch_request(req: Request, ctx: &DaemonCtx) -> Response {
                 Err(e) => Response::Error(e.to_string()),
             }
         }
-        Request::ImportProfile { json } => match ctx.core.import_profile_str(&json) {
-            Ok(outcome) => {
-                sync_proxy_env(ctx);
-                let state_resp =
-                    Response::Event(DaemonEvent::State(ctx.build_state(&ctx.core.snapshot())));
-                if let Ok(line) = encode_line(&state_resp) {
-                    ctx.broadcast_line(&line);
-                }
-                Response::ProfileImported {
-                    servers_imported: outcome.servers_imported,
-                    has_any_server: outcome.has_any_server,
+        Request::ImportProfile {
+            json,
+            allow_custom_dns,
+        } => {
+            if !allow_custom_dns {
+                use hop_core::profile::HopProfile;
+                match HopProfile::from_json_str(&json)
+                    .and_then(|profile| {
+                        crate::ipc::require_custom_dns_consent(&profile.settings.smart_dns, false)
+                    })
+                {
+                    Ok(()) => {}
+                    Err(e) => return Response::Error(e.to_string()),
                 }
             }
-            Err(e) => Response::Error(e.to_string()),
-        },
+            match ctx.core.import_profile_str(&json) {
+                Ok(outcome) => {
+                    sync_proxy_env(ctx);
+                    let state_resp =
+                        Response::Event(DaemonEvent::State(ctx.build_state(&ctx.core.snapshot())));
+                    if let Ok(line) = encode_line(&state_resp) {
+                        ctx.broadcast_line(&line);
+                    }
+                    Response::ProfileImported {
+                        servers_imported: outcome.servers_imported,
+                        has_any_server: outcome.has_any_server,
+                    }
+                }
+                Err(e) => Response::Error(e.to_string()),
+            }
+        }
         Request::ReloadService => {
             ctx.core.check_now();
             Response::Ok

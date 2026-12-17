@@ -2,7 +2,7 @@
 
 use hop_core::UserConfig;
 use hop_core::proxy_link::DetectedProxy;
-use hop_core::settings::{CheckTargets, DomainPresets, ExitSetting};
+use hop_core::settings::{CheckTargets, DomainPresets, ExitSetting, SmartDns};
 use hop_core::state::{ExitCheck, ExitKind, Notice, ProbeResult, ProcStatus, Snapshot, Verdict};
 use hop_core::updater::UpdateInfo;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ pub struct UserConfigDto {
     #[serde(default)]
     pub proxy_all_google: bool,
     #[serde(default)]
-    pub antigravity_magicdns: bool,
+    pub smart_dns: SmartDns,
     pub custom_domains: Vec<String>,
     pub ads_allow: Vec<String>,
     pub check_targets: CheckTargets,
@@ -32,7 +32,7 @@ impl From<&UserConfig> for UserConfigDto {
             proxy_link: c.proxy_link.clone(),
             presets: c.presets,
             proxy_all_google: c.proxy_all_google,
-            antigravity_magicdns: c.antigravity_magicdns,
+            smart_dns: c.smart_dns.clone(),
             custom_domains: c.custom_domains.clone(),
             ads_allow: c.ads_allow.clone(),
             check_targets: c.check_targets,
@@ -56,7 +56,7 @@ impl From<UserConfigDto> for UserConfig {
             proxy_link: d.proxy_link,
             presets: d.presets,
             proxy_all_google: d.proxy_all_google,
-            antigravity_magicdns: d.antigravity_magicdns,
+            smart_dns: d.smart_dns,
             custom_domains: d.custom_domains,
             ads_allow: d.ads_allow,
             check_targets: d.check_targets,
@@ -288,14 +288,30 @@ pub enum Request {
     Subscribe,
     SetExit(ExitSetting),
     SaveConfig(UserConfigDto),
+    SetSmartDns {
+        // None выключает Smart DNS, сохраняя провайдера и сервисы.
+        config: Option<SmartDns>,
+    },
     CheckNow,
     DetectProxies,
     SetSystemProxy(bool),
     GetDiagnostics,
     ExportProfile { include_servers: bool },
-    ImportProfile { json: String },
+    ImportProfile {
+        json: String,
+        #[serde(default)]
+        allow_custom_dns: bool,
+    },
     ReloadService,
     Shutdown,
+}
+
+/// Профиль может перенаправить DNS-запросы выбранных сервисов стороннему провайдеру.
+pub fn require_custom_dns_consent(dns: &SmartDns, allowed: bool) -> anyhow::Result<()> {
+    if dns.enabled && dns.custom_url.is_some() && !allowed {
+        anyhow::bail!("Профиль включает сторонний Smart DNS. Разрешите его при импорте.");
+    }
+    Ok(())
 }
 
 /// Событие в потоке подписки (`Subscribe`).
@@ -430,7 +446,13 @@ mod tests {
                     design: true,
                 },
                 proxy_all_google: true,
-                antigravity_magicdns: true,
+                smart_dns: SmartDns {
+                    enabled: true,
+                    custom_url: Some("https://dns.example/dns-query".into()),
+                    google: true,
+                    openai: false,
+                    claude: true,
+                },
                 custom_domains: vec!["example.com".into()],
                 ads_allow: vec!["allowed.example".into()],
                 check_targets: CheckTargets::default(),
@@ -467,10 +489,10 @@ mod tests {
     fn reads_config_without_google_routing_setting() {
         let mut json = serde_json::to_value(sample_state().config).unwrap();
         json.as_object_mut().unwrap().remove("proxy_all_google");
-        json.as_object_mut().unwrap().remove("antigravity_magicdns");
+        json.as_object_mut().unwrap().remove("smart_dns");
         let config: UserConfigDto = serde_json::from_value(json).unwrap();
         assert!(!config.proxy_all_google);
-        assert!(!config.antigravity_magicdns);
+        assert_eq!(config.smart_dns, SmartDns::default());
     }
 
     #[test]
@@ -481,6 +503,8 @@ mod tests {
             Request::Subscribe,
             Request::SetExit(ExitSetting::OwnUdp),
             Request::SaveConfig(state.config.clone()),
+            Request::SetSmartDns { config: Some(state.config.smart_dns.clone()) },
+            Request::SetSmartDns { config: None },
             Request::CheckNow,
             Request::DetectProxies,
             Request::SetSystemProxy(false),
@@ -492,6 +516,7 @@ mod tests {
                 include_servers: false,
             },
             Request::ImportProfile {
+                allow_custom_dns: true,
                 json: "{\"format\":\"hop-config\",\"version\":1}".into(),
             },
             Request::ReloadService,
@@ -504,6 +529,24 @@ mod tests {
             let decoded: Request = decode_line(&line).unwrap();
             assert_eq!(decoded, req);
         }
+    }
+
+    #[test]
+    fn custom_dns_import_requires_explicit_consent() {
+        let raw = r#"{"op":"import_profile","payload":{"json":"{}"}}"#;
+        assert_eq!(
+            decode_line::<Request>(raw).unwrap(),
+            Request::ImportProfile { json: "{}".into(), allow_custom_dns: false },
+        );
+        let mut dns = sample_state().config.smart_dns;
+        let err = require_custom_dns_consent(&dns, false).unwrap_err();
+        assert!(!err.to_string().contains("dns.example"));
+        assert!(require_custom_dns_consent(&dns, true).is_ok());
+        dns.enabled = false;
+        assert!(require_custom_dns_consent(&dns, false).is_ok());
+        dns.enabled = true;
+        dns.custom_url = None;
+        assert!(require_custom_dns_consent(&dns, false).is_ok());
     }
 
     #[test]

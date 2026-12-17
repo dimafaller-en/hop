@@ -15,7 +15,7 @@ use crate::settings::{
 use crate::trojan::TcpLink;
 
 pub const PROFILE_FORMAT: &str = "hop-config";
-pub const PROFILE_VERSION: u32 = 1;
+pub const PROFILE_VERSION: u32 = 2;
 pub const PROFILE_EXTENSION: &str = "hop";
 const MAX_PROFILE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -44,8 +44,6 @@ impl HopProfile {
         settings.custom_domains = normalize_domains(&settings.custom_domains).unwrap_or_default();
         settings.ads_allow = normalize_domains(&settings.ads_allow).unwrap_or_default();
         settings.check_targets = settings.check_targets.normalized();
-        // Не подключать сторонний DNS без локального выбора на другом устройстве.
-        settings.antigravity_magicdns = false;
         Self {
             format: PROFILE_FORMAT.to_string(),
             version: PROFILE_VERSION,
@@ -80,9 +78,10 @@ impl HopProfile {
             );
         }
 
-        if profile.settings.antigravity_magicdns {
-            bail!("Режим Google через MagicDNS включается только в локальных настройках Hop");
+        if profile.version == 1 && profile.settings.smart_dns.enabled {
+            bail!("Профиль .hop первой версии не поддерживает активный Smart DNS");
         }
+        profile.settings.smart_dns.validate()?;
         validate_ports(profile.settings.main_port, profile.settings.antigravity_port)?;
         if !profile.settings.check_targets.any() {
             bail!("В профиле отключены все сервисы проверки (Anthropic, OpenAI, Antigravity)");
@@ -226,10 +225,10 @@ mod tests {
             name: "Local only".into(),
         });
         let mut settings = sample_settings();
-        settings.antigravity_magicdns = true;
+        settings.smart_dns.enabled = true;
         let profile = HopProfile::new(settings.clone(), Some(servers));
-        assert!(!profile.settings.antigravity_magicdns);
-        assert!(!HopProfile::new(settings, None).settings.antigravity_magicdns);
+        assert!(profile.settings.smart_dns.active_google());
+        assert!(HopProfile::new(settings, None).settings.smart_dns.active_google());
         let json = profile.to_json_pretty().unwrap();
         assert!(!json.contains("fallback"));
         let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -258,6 +257,24 @@ mod tests {
         assert!(!json_no.contains("secret@"));
         let parsed_no = HopProfile::from_json_str(&json_no).unwrap();
         assert!(parsed_no.servers.is_none());
+    }
+
+    #[test]
+    fn smart_dns_profile_roundtrip_and_legacy_import() {
+        let legacy = r#"{"format":"hop-config","version":1,"settings":{"antigravity_magicdns":false}}"#;
+        assert!(!HopProfile::from_json_str(legacy).unwrap().settings.smart_dns.enabled);
+        assert!(HopProfile::from_json_str(&legacy.replace("false", "true")).is_err());
+        let mut st = Settings::default();
+        st.smart_dns.enabled = true;
+        st.smart_dns.openai = true;
+        st.smart_dns.claude = true;
+        st.smart_dns.google = false;
+        st.smart_dns.custom_url = Some("https://dns.example.net:8443/my-dns".into());
+        let profile = HopProfile::new(st.clone(), None);
+        let json = profile.to_json_pretty().unwrap();
+        assert_eq!(HopProfile::from_json_str(&json).unwrap().settings, st);
+        assert!(HopProfile::from_json_str(&json.replace("https:", "http:")).is_err());
+        assert!(HopProfile::from_json_str(&json.replace("\"google\": false", "\"youtube\": true")).is_err());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use hop_core::pac::{PAC_URL, pac_url};
+use hop_core::pac::{PAC_URL, settings_pac_url};
 use hop_core::settings::Settings;
 use hop_core::state::State;
 use hop_core::{CorePaths, Platform, SingBoxController};
@@ -73,7 +73,7 @@ impl Platform for LinuxPlatform {
         let st = Settings::load(&paths.settings());
         sysproxy::apply(
             &linux_paths,
-            pac_url(st.proxy_all_google),
+            &settings_pac_url(&st),
             st.main_port,
             st.antigravity_port,
         )

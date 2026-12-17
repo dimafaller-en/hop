@@ -9,6 +9,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::applog::log;
+use crate::settings::{Settings, SmartDns};
+use crate::singbox_config::{YOUTUBE_HOSTS, YOUTUBE_SUFFIXES, YOUTUBE_LOGIN_HOST};
 use crate::singbox_config::{
     ANTHROPIC, ANTIGRAVITY_DIRECT_GOOGLEAPIS, ANTIGRAVITY_SUFFIXES, OPENAI,
     antigravity_exact_hosts, google_domains,
@@ -25,21 +27,39 @@ pub fn pac_url(proxy_all_google: bool) -> &'static str {
     }
 }
 
+/// Invalidate cached proxy scripts when a service changes its fallback policy.
+/// A PAC URL never contains the provider address or personal identifiers.
+pub fn settings_pac_url(st: &Settings) -> String {
+    let dns = &st.smart_dns;
+    if !dns.enabled {
+        return pac_url(st.proxy_all_google).into();
+    }
+    let mask = u8::from(dns.google) | (u8::from(dns.openai) << 1)
+        | (u8::from(dns.claude) << 2) | (u8::from(st.proxy_all_google) << 3);
+    format!("{PAC_URL}?smart={mask}")
+}
+
+pub fn is_hop_pac_url(url: &str) -> bool {
+    url == PAC_URL || url == pac_url(true)
+        || url.strip_prefix(PAC_URL).and_then(|q| q.strip_prefix("?smart="))
+            .is_some_and(|value| (1..=15).any(|n| n != 8 && value == n.to_string()))
+}
+
 pub fn pac_text(
     main_port: u16,
     antigravity_port: u16,
     custom_domains: &[String],
     proxy_all_google: bool,
 ) -> String {
-    pac_text_with_magic(main_port, antigravity_port, custom_domains, proxy_all_google, false)
+    pac_text_with_smart_dns(main_port, antigravity_port, custom_domains, proxy_all_google, &SmartDns::default())
 }
 
-pub fn pac_text_with_magic(
+pub fn pac_text_with_smart_dns(
     main_port: u16,
     antigravity_port: u16,
     custom_domains: &[String],
     proxy_all_google: bool,
-    antigravity_magicdns: bool,
+    dns: &SmartDns,
 ) -> String {
     let exact: BTreeMap<_, _> = antigravity_exact_hosts()
         .iter()
@@ -51,8 +71,27 @@ pub fn pac_text_with_magic(
         .copied()
         .chain(custom_domains.iter().map(String::as_str))
         .collect();
-    let (google_matcher, google_route) = if proxy_all_google || antigravity_magicdns {
+    let mut strict = Vec::new();
+    if dns.enabled && dns.openai {
+        strict.extend_from_slice(OPENAI);
+    }
+    if dns.enabled && dns.claude {
+        strict.extend_from_slice(ANTHROPIC);
+    }
+    let strict_route = if strict.is_empty() {
+        String::new()
+    } else {
+        format!("  if (matchesSuffix(host, {})) return \"PROXY 127.0.0.1:{main_port}\";\n",
+            serde_json::json!(strict))
+    };
+    let (google_matcher, google_route) = if proxy_all_google || dns.active_google() {
         let google = google_domains();
+        // In Smart DNS-only mode YouTube keeps its ordinary PAC rules.
+        // Evaluate its login name first, before matching youtube.com.
+        let exclusion = if !proxy_all_google {
+            format!("  if (host != \"{YOUTUBE_LOGIN_HOST}\" && ({}.indexOf(host) !== -1 || matchesSuffix(host, {}))) return false;\n",
+                serde_json::json!(YOUTUBE_HOSTS), serde_json::json!(YOUTUBE_SUFFIXES))
+        } else { String::new() };
         let exact: BTreeMap<_, _> = google.exact.iter().map(|host| (host, true)).collect();
         let suffixes: BTreeMap<_, _> = google.suffixes.iter().map(|host| (host, true)).collect();
         (
@@ -60,7 +99,7 @@ pub fn pac_text_with_magic(
                 r#"var googleHosts = {};
 var googleSuffixes = {};
 function isGoogleDomain(host) {{
-  if (googleHosts[host] === true) return true;
+{exclusion}  if (googleHosts[host] === true) return true;
   while (true) {{
     if (googleSuffixes[host] === true) return true;
     var dot = host.indexOf(".");
@@ -72,7 +111,10 @@ function isGoogleDomain(host) {{
                 serde_json::json!(exact),
                 serde_json::json!(suffixes),
             ),
-            format!("  if (isGoogleDomain(host)) return \"PROXY 127.0.0.1:{antigravity_port}\";\n"),
+            format!("  if (isGoogleDomain(host)) return \"PROXY 127.0.0.1:{antigravity_port}\";\n{}",
+                if proxy_all_google { String::new() } else {
+                    format!("  if (matchesSuffix(host, {})) return \"DIRECT\";\n", serde_json::json!(ANTIGRAVITY_DIRECT_GOOGLEAPIS))
+                }),
         )
     } else {
         (
@@ -93,7 +135,7 @@ function isGoogleDomain(host) {{
 }}
 function FindProxyForURL(url, host) {{
   host = host.toLowerCase().replace(/\.$/, "");
-{google_route}  if (antigravityHosts[host] === true || matchesSuffix(host, {})) {{
+{google_route}{strict_route}  if (antigravityHosts[host] === true || matchesSuffix(host, {})) {{
     return "PROXY 127.0.0.1:{antigravity_port}";
   }}
   if (matchesSuffix(host, {})) return "PROXY 127.0.0.1:{main_port}; DIRECT";
@@ -249,9 +291,23 @@ mod tests {
     }
 
     #[test]
-    fn magic_pac_uses_all_google_even_for_an_older_profile() {
-        assert_eq!(pac_text_with_magic(1400, 1414, &[], false, true), pac_text(1400, 1414, &[], true));
-        assert_ne!(pac_text_with_magic(1400, 1414, &[], false, true), pac_text(1400, 1414, &[], false));
+    fn smart_dns_pac_has_separate_service_and_youtube_rules() {
+        let mut st = Settings::default();
+        st.smart_dns.enabled = true;
+        let pac = pac_text_with_smart_dns(1400, 1414, &[], false, &st.smart_dns);
+        assert!(pac.contains("host != \"accounts.youtube.com\""));
+        assert!(pac.contains("\"googlevideo.com\""));
+        assert!(pac.contains("\"youtubei.googleapis.com\""));
+        let before = settings_pac_url(&st);
+        st.smart_dns.google = false;
+        st.smart_dns.openai = true;
+        let pac = pac_text_with_smart_dns(1400, 1414, &[], false, &st.smart_dns);
+        assert!(!pac.contains("googleSuffixes"));
+        let strict = pac.lines().find(|line| line.contains("1400\";")).unwrap();
+        assert!(strict.contains("chatgpt.com") && !strict.contains("claude.ai"));
+        assert_ne!(before, settings_pac_url(&st));
+        assert!(is_hop_pac_url(&before) && is_hop_pac_url(&settings_pac_url(&st)));
+        assert!(!is_hop_pac_url(&format!("{PAC_URL}?smart=7&other=1")));
     }
 
     #[test]

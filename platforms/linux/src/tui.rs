@@ -8,7 +8,7 @@ use crossterm::event::{
 };
 use hop_core::diag::strip_ansi;
 use hop_core::settings::{
-    CheckTargets, DomainPresets, ExitSetting, parse_custom_domains, validate_ports,
+    CheckTargets, DomainPresets, ExitSetting, SmartDns, parse_custom_domains, validate_ports,
 };
 use hop_core::state::{Level, Snapshot};
 use ratatui::Frame;
@@ -109,6 +109,7 @@ pub enum UiCommand {
     },
     ImportProfile {
         path: String,
+        allow_custom_dns: bool,
     },
     CopyProxy { slot: CopySlot, text: String },
     CopyDiagnostics,
@@ -128,6 +129,11 @@ pub enum SettingsField {
     PresetDevAi,
     PresetDesign,
     ProxyAllGoogle,
+    SmartDnsEnabled,
+    SmartDnsUrl,
+    SmartDnsGoogle,
+    SmartDnsOpenAi,
+    SmartDnsClaude,
     CustomDomains,
     TargetAnthropic,
     TargetOpenAi,
@@ -141,7 +147,7 @@ pub enum SettingsField {
 }
 
 impl SettingsField {
-    pub const ALL: [SettingsField; 18] = [
+    pub const ALL: [SettingsField; 23] = [
         Self::UdpLink,
         Self::TcpLink,
         Self::ProxyLink,
@@ -150,6 +156,11 @@ impl SettingsField {
         Self::PresetDevAi,
         Self::PresetDesign,
         Self::ProxyAllGoogle,
+        Self::SmartDnsEnabled,
+        Self::SmartDnsUrl,
+        Self::SmartDnsGoogle,
+        Self::SmartDnsOpenAi,
+        Self::SmartDnsClaude,
         Self::CustomDomains,
         Self::TargetAnthropic,
         Self::TargetOpenAi,
@@ -168,6 +179,7 @@ impl SettingsField {
             Self::UdpLink
                 | Self::TcpLink
                 | Self::ProxyLink
+                | Self::SmartDnsUrl
                 | Self::CustomDomains
                 | Self::MainPort
                 | Self::AgPort
@@ -181,6 +193,10 @@ impl SettingsField {
                 | Self::PresetDevAi
                 | Self::PresetDesign
                 | Self::ProxyAllGoogle
+                | Self::SmartDnsEnabled
+                | Self::SmartDnsGoogle
+                | Self::SmartDnsOpenAi
+                | Self::SmartDnsClaude
                 | Self::TargetAnthropic
                 | Self::TargetOpenAi
                 | Self::TargetAntigravity
@@ -204,12 +220,17 @@ impl SettingsField {
             Self::ProxyLink | Self::DetectProxyBtn => 2,
             Self::PresetGemini | Self::PresetDevAi | Self::PresetDesign => 3,
             Self::ProxyAllGoogle => 4,
-            Self::CustomDomains => 5,
-            Self::TargetAnthropic | Self::TargetOpenAi | Self::TargetAntigravity => 6,
-            Self::MainPort => 7,
-            Self::AgPort => 8,
-            Self::SaveBtn | Self::CancelBtn => 9,
-            Self::ExportBtn | Self::ImportBtn => 10,
+            Self::SmartDnsEnabled => 5,
+            Self::SmartDnsUrl => 6,
+            Self::SmartDnsGoogle => 7,
+            Self::SmartDnsOpenAi => 8,
+            Self::SmartDnsClaude => 9,
+            Self::CustomDomains => 10,
+            Self::TargetAnthropic | Self::TargetOpenAi | Self::TargetAntigravity => 11,
+            Self::MainPort => 12,
+            Self::AgPort => 13,
+            Self::SaveBtn | Self::CancelBtn => 14,
+            Self::ExportBtn | Self::ImportBtn => 15,
         }
     }
 }
@@ -320,6 +341,7 @@ pub struct ProfilePrompt {
     pub mode: ProfilePromptMode,
     pub path: TextInput,
     pub include_servers: bool,
+    pub allow_custom_dns: bool,
 }
 
 /// Состояние формы настроек.
@@ -330,7 +352,8 @@ pub struct SettingsForm {
     pub proxy_link: TextInput,
     pub presets: DomainPresets,
     pub proxy_all_google: bool,
-    pub antigravity_magicdns: bool,
+    pub smart_dns: SmartDns,
+    pub smart_dns_url: TextInput,
     pub custom_domains: TextInput,
     pub check_targets: CheckTargets,
     pub main_port: TextInput,
@@ -355,7 +378,8 @@ impl SettingsForm {
             proxy_link: TextInput::new(&cfg.proxy_link),
             presets: cfg.presets,
             proxy_all_google: cfg.proxy_all_google,
-            antigravity_magicdns: cfg.antigravity_magicdns,
+            smart_dns: cfg.smart_dns.clone(),
+            smart_dns_url: TextInput::new(cfg.smart_dns.custom_url.as_deref().unwrap_or("")),
             custom_domains: TextInput::new(cfg.custom_domains.join(", ")),
             check_targets: cfg.check_targets,
             main_port: TextInput::new(cfg.main_port.to_string()),
@@ -379,7 +403,8 @@ impl SettingsForm {
         self.proxy_link.set(&cfg.proxy_link);
         self.presets = cfg.presets;
         self.proxy_all_google = cfg.proxy_all_google;
-        self.antigravity_magicdns = cfg.antigravity_magicdns;
+        self.smart_dns = cfg.smart_dns.clone();
+        self.smart_dns_url.set(cfg.smart_dns.custom_url.as_deref().unwrap_or(""));
         self.custom_domains.set(cfg.custom_domains.join(", "));
         self.check_targets = cfg.check_targets;
         self.main_port.set(cfg.main_port.to_string());
@@ -392,6 +417,7 @@ impl SettingsForm {
             SettingsField::UdpLink => Some(&mut self.udp_link),
             SettingsField::TcpLink => Some(&mut self.tcp_link),
             SettingsField::ProxyLink => Some(&mut self.proxy_link),
+            SettingsField::SmartDnsUrl => Some(&mut self.smart_dns_url),
             SettingsField::CustomDomains => Some(&mut self.custom_domains),
             SettingsField::MainPort => Some(&mut self.main_port),
             SettingsField::AgPort => Some(&mut self.ag_port),
@@ -405,6 +431,10 @@ impl SettingsForm {
             SettingsField::PresetDevAi => self.presets.dev_ai = !self.presets.dev_ai,
             SettingsField::PresetDesign => self.presets.design = !self.presets.design,
             SettingsField::ProxyAllGoogle => self.proxy_all_google = !self.proxy_all_google,
+            SettingsField::SmartDnsEnabled => self.smart_dns.enabled = !self.smart_dns.enabled,
+            SettingsField::SmartDnsGoogle => self.smart_dns.google = !self.smart_dns.google,
+            SettingsField::SmartDnsOpenAi => self.smart_dns.openai = !self.smart_dns.openai,
+            SettingsField::SmartDnsClaude => self.smart_dns.claude = !self.smart_dns.claude,
             SettingsField::TargetAnthropic => {
                 self.check_targets.anthropic = !self.check_targets.anthropic;
             }
@@ -440,13 +470,20 @@ impl SettingsForm {
         let custom_domains =
             parse_custom_domains(&self.custom_domains.value).map_err(|e| e.to_string())?;
 
+        let custom_url = self.smart_dns_url.value.trim();
+        let smart_dns = SmartDns {
+            custom_url: (!custom_url.is_empty()).then(|| custom_url.to_owned()),
+            ..self.smart_dns.clone()
+        };
+        smart_dns.validate().map_err(|e| e.to_string())?;
+
         Ok(UserConfigDto {
             own_link: self.tcp_link.value.trim().to_string(),
             udp_link: self.udp_link.value.trim().to_string(),
             proxy_link: self.proxy_link.value.trim().to_string(),
             presets: self.presets,
             proxy_all_google: self.proxy_all_google,
-            antigravity_magicdns: self.antigravity_magicdns,
+            smart_dns,
             custom_domains,
             ads_allow: self.ads_allow.clone(),
             check_targets: self.check_targets,
@@ -727,6 +764,7 @@ impl App {
             mode,
             path: TextInput::new(default_hop_profile_path()),
             include_servers: true,
+            allow_custom_dns: false,
         });
     }
 
@@ -952,8 +990,11 @@ impl App {
                 form.error = None;
                 return None;
             }
-            if key.code == KeyCode::Tab && prompt.mode == ProfilePromptMode::Export {
-                prompt.include_servers = !prompt.include_servers;
+            if key.code == KeyCode::Tab {
+                match prompt.mode {
+                    ProfilePromptMode::Export => prompt.include_servers = !prompt.include_servers,
+                    ProfilePromptMode::Import => prompt.allow_custom_dns = !prompt.allow_custom_dns,
+                }
                 return None;
             }
             if key.code == KeyCode::Enter {
@@ -964,6 +1005,7 @@ impl App {
                 }
                 let mode = prompt.mode;
                 let include_servers = prompt.include_servers;
+                let allow_custom_dns = prompt.allow_custom_dns;
                 form.profile_prompt = None;
                 form.profile_busy = true;
                 form.error = None;
@@ -979,7 +1021,10 @@ impl App {
                         path,
                         include_servers,
                     },
-                    ProfilePromptMode::Import => UiCommand::ImportProfile { path },
+                    ProfilePromptMode::Import => UiCommand::ImportProfile {
+                        path,
+                        allow_custom_dns,
+                    },
                 });
             }
             if apply_text_input_key(&mut prompt.path, key) == TextInputKeyOutcome::Edited {
@@ -1671,7 +1716,7 @@ impl App {
         let input_w = body_area.width.saturating_sub(24).max(16) as usize;
         let proxy_input_w = body_area.width.saturating_sub(35).max(12) as usize;
 
-        let mut lines: Vec<(usize, Line<'static>)> = Vec::with_capacity(11);
+        let mut lines: Vec<(usize, Line<'static>)> = Vec::with_capacity(16);
 
         lines.push((
             0,
@@ -1728,8 +1773,45 @@ impl App {
             )),
         ));
 
+        let dns = &form.smart_dns;
         lines.push((
-            5,
+            SettingsField::SmartDnsEnabled.row_index(),
+            Line::from(render_checkbox(
+                "Включить Smart DNS",
+                dns.enabled,
+                form.focus == SettingsField::SmartDnsEnabled,
+            )),
+        ));
+        let dns_url_label = if form.smart_dns_url.value.trim().is_empty() {
+            "HTTPS-адрес (MagicDNS): "
+        } else {
+            "HTTPS-адрес:  "
+        };
+        lines.push((
+            SettingsField::SmartDnsUrl.row_index(),
+            render_input_row(
+                dns_url_label,
+                &form.smart_dns_url,
+                form.focus == SettingsField::SmartDnsUrl,
+                input_w,
+            ),
+        ));
+        for (field, label, selected) in [
+            (SettingsField::SmartDnsGoogle, "Google и вход в аккаунт", dns.google),
+            (SettingsField::SmartDnsOpenAi, "OpenAI и ChatGPT", dns.openai),
+            (SettingsField::SmartDnsClaude, "Claude", dns.claude),
+        ] {
+            lines.push((
+                field.row_index(),
+                Line::from(vec![
+                    Span::raw("  "),
+                    render_checkbox(label, selected, form.focus == field),
+                ]),
+            ));
+        }
+
+        lines.push((
+            10,
             render_input_row(
                 "Свои домены:  ",
                 &form.custom_domains,
@@ -1739,7 +1821,7 @@ impl App {
         ));
 
         lines.push((
-            6,
+            11,
             Line::from(vec![
                 Span::styled("Проверять:    ", Style::default().fg(Color::Gray)),
                 render_checkbox(
@@ -1763,17 +1845,17 @@ impl App {
         ));
 
         lines.push((
-            7,
+            12,
             render_input_row("Основной порт:", &form.main_port, form.focus == SettingsField::MainPort, 10),
         ));
         lines.push((
-            8,
+            13,
             render_input_row("Порт AG:      ", &form.ag_port, form.focus == SettingsField::AgPort, 10),
         ));
 
         let save_label = if form.saving { " [Сохранение…] " } else { " [Сохранить] " };
         lines.push((
-            9,
+            14,
             Line::from(vec![
                 Span::raw("              "),
                 Span::styled(
@@ -1797,7 +1879,7 @@ impl App {
         ));
 
         lines.push((
-            10,
+            15,
             Line::from(vec![
                 Span::styled("Профиль .hop: ", Style::default().fg(Color::Gray)),
                 Span::styled(
@@ -1871,11 +1953,29 @@ impl App {
                         ),
                         action: ClickAction::FocusSettingsField(SettingsField::ProxyAllGoogle),
                     }),
-                    5 => self.hits.push(HitBox {
+                    5..=9 => {
+                        let field = match row_id {
+                            5 => SettingsField::SmartDnsEnabled,
+                            6 => SettingsField::SmartDnsUrl,
+                            7 => SettingsField::SmartDnsGoogle,
+                            8 => SettingsField::SmartDnsOpenAi,
+                            _ => SettingsField::SmartDnsClaude,
+                        };
+                        self.hits.push(HitBox {
+                            rect: Rect::new(
+                                body_area.x,
+                                y,
+                                line.width().min(usize::from(body_area.width)) as u16,
+                                1,
+                            ),
+                            action: ClickAction::FocusSettingsField(field),
+                        });
+                    }
+                    10 => self.hits.push(HitBox {
                         rect: Rect::new(body_area.x, y, body_area.width, 1),
                         action: ClickAction::FocusSettingsField(SettingsField::CustomDomains),
                     }),
-                    6 => {
+                    11 => {
                         let x0 = body_area.x + 14;
                         self.hits.push(HitBox {
                             rect: Rect::new(x0, y, 15, 1),
@@ -1890,15 +1990,15 @@ impl App {
                             action: ClickAction::FocusSettingsField(SettingsField::TargetAntigravity),
                         });
                     }
-                    7 => self.hits.push(HitBox {
+                    12 => self.hits.push(HitBox {
                         rect: Rect::new(body_area.x, y, body_area.width, 1),
                         action: ClickAction::FocusSettingsField(SettingsField::MainPort),
                     }),
-                    8 => self.hits.push(HitBox {
+                    13 => self.hits.push(HitBox {
                         rect: Rect::new(body_area.x, y, body_area.width, 1),
                         action: ClickAction::FocusSettingsField(SettingsField::AgPort),
                     }),
-                    9 => {
+                    14 => {
                         let x0 = body_area.x + 14;
                         self.hits.push(HitBox {
                             rect: Rect::new(x0, y, 14, 1),
@@ -1909,7 +2009,7 @@ impl App {
                             action: ClickAction::FocusSettingsField(SettingsField::CancelBtn),
                         });
                     }
-                    10 => {
+                    15 => {
                         let x0 = body_area.x + 14;
                         self.hits.push(HitBox {
                             rect: Rect::new(x0, y, 16, 1),
@@ -1938,7 +2038,7 @@ impl App {
                         "Экспорт (настр): "
                     }
                 }
-                ProfilePromptMode::Import => "Импорт (.hop):   ",
+                ProfilePromptMode::Import => "Импорт (.hop):  ",
             };
             let label_w = label.chars().count() as u16;
             let path_w = status_area.width.saturating_sub(label_w + 3).max(10) as usize;
@@ -1962,9 +2062,12 @@ impl App {
             } else {
                 Line::from(vec![
                     Span::styled("Enter", Style::default().fg(Color::Cyan)),
-                    Span::styled(" импортировать  ", Style::default().fg(Color::DarkGray)),
-                    Span::styled("Esc", Style::default().fg(Color::Cyan)),
-                    Span::styled(" отмена", Style::default().fg(Color::DarkGray)),
+                    Span::styled(" импорт  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("Tab", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        if prompt.allow_custom_dns { " сторонний DNS: да" } else { " сторонний DNS: нет" },
+                        Style::default().fg(Color::Gray),
+                    ),
                 ])
             };
             frame.render_widget(Paragraph::new(hint), hint_area);
@@ -1979,6 +2082,10 @@ impl App {
                     truncate_chars(info, status_area.width as usize),
                     Style::default().fg(Color::Green),
                 ))
+            } else if form_ref.focus == SettingsField::SmartDnsUrl {
+                Line::from("Пустой адрес — MagicDNS")
+            } else if form_ref.focus == SettingsField::SmartDnsGoogle {
+                Line::from("YouTube — только вход в аккаунт")
             } else {
                 Line::from("")
             };
@@ -2278,7 +2385,7 @@ fn render_input_row(
             String::new()
         };
         let pad_len = w.saturating_sub(slice_chars.len().max(rel_cursor + 1));
-        spans.push(Span::styled("[", Style::default().fg(Color::Cyan)));
+        spans.push(Span::styled("[", Style::default().fg(Color::Gray)));
         spans.push(Span::styled(before, Style::default().fg(Color::White)));
         spans.push(Span::styled(
             at_cursor.to_string(),
@@ -2288,7 +2395,7 @@ fn render_input_row(
         if pad_len > 0 {
             spans.push(Span::styled(" ".repeat(pad_len), Style::default().fg(Color::DarkGray)));
         }
-        spans.push(Span::styled("]", Style::default().fg(Color::Cyan)));
+        spans.push(Span::styled("]", Style::default().fg(Color::Gray)));
     } else {
         let shown = if slice.is_empty() {
             "(пусто)".to_string()
@@ -2300,7 +2407,9 @@ fn render_input_row(
         } else {
             Color::White
         };
-        spans.push(Span::styled(format!("[{shown}]"), Style::default().fg(color)));
+        spans.push(Span::styled("[", Style::default().fg(Color::Gray)));
+        spans.push(Span::styled(shown, Style::default().fg(color)));
+        spans.push(Span::styled("]", Style::default().fg(Color::Gray)));
     }
     Line::from(spans)
 }
@@ -2995,7 +3104,10 @@ mod linux_runner {
                     let _ = tx.send(BackendMsg::ExportProfileResult(res));
                 });
             }
-            UiCommand::ImportProfile { path } => {
+            UiCommand::ImportProfile {
+                path,
+                allow_custom_dns,
+            } => {
                 let b = backend.clone();
                 let tx = tx.clone();
                 thread::spawn(move || {
@@ -3003,12 +3115,17 @@ mod linux_runner {
                     let res = (|| -> std::result::Result<(bool, UserConfigDto), String> {
                         let profile =
                             HopProfile::read_from_file(&source).map_err(|e| e.to_string())?;
+                        crate::ipc::require_custom_dns_consent(
+                            &profile.settings.smart_dns,
+                            allow_custom_dns,
+                        )
+                        .map_err(|_| "Сторонний DNS в профиле. Откройте импорт и нажмите Tab.".to_owned())?;
                         let json = profile.to_json_pretty().map_err(|e| e.to_string())?;
                         match b.as_ref() {
                             Backend::Daemon { paths } => {
                                 let sock = paths.socket_path();
                                 let servers_imported =
-                                    match send_request(&sock, &Request::ImportProfile { json }) {
+                                    match send_request(&sock, &Request::ImportProfile { json, allow_custom_dns }) {
                                         Ok(Response::ProfileImported {
                                             servers_imported,
                                             ..
@@ -3119,7 +3236,7 @@ mod tests {
                 udp_link: "hysteria2://pass@udp.example:443?sni=udp.example".into(),
                 proxy_link: String::new(),
                 proxy_all_google: false,
-                antigravity_magicdns: false,
+                smart_dns: SmartDns::default(),
                 presets: DomainPresets {
                     gemini: true,
                     dev_ai: false,
@@ -3221,9 +3338,32 @@ mod tests {
     }
 
     #[test]
+    fn settings_form_smart_dns_preserves_independent_choices() {
+        let mut form = SettingsForm::from_config(&sample_state().config);
+        form.focus = SettingsField::SmartDnsEnabled;
+        form.toggle_focused_checkbox();
+        form.focus = form.focus.next();
+        assert_eq!(form.focus, SettingsField::SmartDnsUrl);
+        form.active_input_mut().unwrap().set("https://dns.example/dns-query");
+        form.focus = SettingsField::SmartDnsOpenAi;
+        form.toggle_focused_checkbox();
+        form.focus = SettingsField::SmartDnsClaude;
+        form.toggle_focused_checkbox();
+        let cfg = form.validate_and_build().unwrap();
+        assert!(cfg.smart_dns.enabled && cfg.smart_dns.google && cfg.smart_dns.openai && cfg.smart_dns.claude);
+        assert_eq!(cfg.smart_dns.custom_url.as_deref(), Some("https://dns.example/dns-query"));
+        assert!(!cfg.proxy_all_google);
+        form.smart_dns_url.set("http://dns.example/dns-query");
+        assert!(form.validate_and_build().is_err());
+        form.smart_dns_url.clear();
+        assert!(form.validate_and_build().unwrap().smart_dns.custom_url.is_none());
+    }
+
+    #[test]
     fn settings_form_editing_presets_detect_and_validation() {
         let mut state = sample_state();
-        state.config.antigravity_magicdns = true;
+        state.config.smart_dns.enabled = true;
+        state.config.smart_dns.google = true;
         let mut app = App::new(state, false, SysproxyDisplay::Applied, true, true);
         let now = Instant::now();
 
@@ -3298,7 +3438,8 @@ mod tests {
                 assert_eq!(cfg.proxy_link, "socks5://127.0.0.1:1080");
                 assert!(cfg.presets.dev_ai);
                 assert!(cfg.proxy_all_google);
-                assert!(cfg.antigravity_magicdns);
+                assert!(cfg.smart_dns.enabled);
+                assert!(cfg.smart_dns.google);
             }
             other => panic!("ожидался SaveConfig, получено {other:?}"),
         }
@@ -3394,16 +3535,33 @@ mod tests {
             app.handle_key(key(KeyCode::Enter), now),
             Some(UiCommand::ImportProfile {
                 path: "/tmp/imported.hop".into(),
+                allow_custom_dns: false,
+            })
+        );
+
+        app.on_import_profile_result(Err("Требуется согласие".into()), now);
+        app.open_profile_prompt(ProfilePromptMode::Import);
+        app.handle_key(key(KeyCode::Tab), now);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter), now),
+            Some(UiCommand::ImportProfile {
+                path: default_hop_profile_path(),
+                allow_custom_dns: true,
             })
         );
 
         let mut updated_cfg = sample_state().config;
         updated_cfg.main_port = 1550;
         updated_cfg.proxy_all_google = true;
+        updated_cfg.smart_dns.enabled = true;
+        updated_cfg.smart_dns.custom_url = Some("https://dns.example/dns-query".into());
         app.on_import_profile_result(Ok((true, updated_cfg)), now);
-        assert_eq!(app.settings_form.as_ref().unwrap().main_port.value, "1550");
-        assert!(app.settings_form.as_ref().unwrap().proxy_all_google);
-        assert!(app.settings_form.as_ref().unwrap().error.is_none());
+        let form = app.settings_form.as_ref().unwrap();
+        assert_eq!(form.main_port.value, "1550");
+        assert!(form.proxy_all_google);
+        assert!(form.smart_dns.enabled);
+        assert_eq!(form.smart_dns_url.value, "https://dns.example/dns-query");
+        assert!(form.error.is_none());
 
         // Рендер настроек с открытым prompt не паникует.
         app.open_profile_prompt(ProfilePromptMode::Export);

@@ -11,6 +11,7 @@ use hop_core::proxy_link::ProxyLink;
 use hop_core::singbox_config::{
     DEFAULT_ANTIGRAVITY_PORT, DEFAULT_MAIN_PORT, Options, build, build_for_paths, write_and_check,
 };
+use hop_core::settings::SmartDns;
 use hop_core::state::ExitKind;
 use hop_core::trojan::TcpLink;
 
@@ -78,26 +79,37 @@ fn generated_config_passes_singbox_check() {
     let proxy_socks = ProxyLink::parse("socks5://127.0.0.1:10808").unwrap();
     let custom = vec!["cursor.sh".to_string(), "copilot.github.com".to_string()];
 
+    let disabled = SmartDns::default();
+    let google = SmartDns { enabled: true, ..Default::default() };
+    let openai = SmartDns { google: false, openai: true, ..google.clone() };
+    let claude = SmartDns { google: false, claude: true, ..google.clone() };
+    let all = SmartDns {
+        openai: true, claude: true, custom_url: Some("https://doh.example.org:8443/tenant/dns-query".into()),
+        ..google.clone()
+    };
+
     let cases = [
-        ("empty", None, None, None, None, &[][..], false, false, false),
-        ("vless-reality", Some(&own_r), None, None, Some(ExitKind::Own), &[][..], false, false, false),
-        ("vless-ws", Some(&own_ws), None, None, Some(ExitKind::Own), &custom[..], false, false, false),
-        ("vless-grpc", Some(&own_grpc), None, None, Some(ExitKind::Own), &custom[..], false, false, false),
-        ("trojan-ws-and-udp", Some(&own_tr), Some(&udp), None, Some(ExitKind::OwnUdp), &custom[..], false, false, false),
-        ("proxy-http", None, None, Some(&proxy_http), Some(ExitKind::Proxy), &custom[..], false, false, false),
-        ("proxy-socks5-with-own", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], false, false, false),
-        ("dns-in-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, true, false),
-        ("dns-in-no-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, false, false),
-        ("magicdns-with-dns-in", Some(&own_r), Some(&udp), None, Some(ExitKind::Own), &custom[..], true, true, true),
-        ("magicdns-without-dns-in", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], false, false, true),
+        ("empty", None, None, None, None, &[][..], false, false, false, &disabled),
+        ("vless-reality", Some(&own_r), None, None, Some(ExitKind::Own), &[][..], false, false, false, &disabled),
+        ("vless-ws", Some(&own_ws), None, None, Some(ExitKind::Own), &custom[..], false, false, false, &disabled),
+        ("vless-grpc", Some(&own_grpc), None, None, Some(ExitKind::Own), &custom[..], false, false, false, &disabled),
+        ("trojan-ws-and-udp", Some(&own_tr), Some(&udp), None, Some(ExitKind::OwnUdp), &custom[..], false, false, false, &disabled),
+        ("proxy-http", None, None, Some(&proxy_http), Some(ExitKind::Proxy), &custom[..], false, false, false, &disabled),
+        ("proxy-socks5-with-own", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], false, false, false, &disabled),
+        ("dns-in-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, true, true, &disabled),
+        ("dns-in-no-redirect", Some(&own_r), None, None, Some(ExitKind::Own), &custom[..], true, false, false, &disabled),
+        ("smart-dns-google", Some(&own_r), Some(&udp), None, Some(ExitKind::Own), &custom[..], true, true, true, &google),
+        ("smart-dns-openai", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], false, false, false, &openai),
+        ("smart-dns-claude", Some(&own_r), None, Some(&proxy_socks), Some(ExitKind::Proxy), &custom[..], true, false, false, &claude),
+        ("smart-dns-all-with-custom-doh", Some(&own_r), Some(&udp), None, Some(ExitKind::Own), &custom[..], true, true, false, &all),
     ];
 
-    for (name, o, u, p, def, domains, dns_in, dns_redirect, antigravity_magicdns) in cases {
+    for (name, o, u, p, def, domains, dns_in, dns_redirect, proxy_all_google, smart_dns) in cases {
         let cfg = build(&Options {
             own: o,
             own_udp: u,
             proxy: p,
-            fallback: (dns_redirect && !antigravity_magicdns).then_some(&own_ws),
+            fallback: (dns_redirect && !smart_dns.enabled).then_some(&own_ws),
             proxy_check_port: None,
             default_exit: def,
             secret: "abc",
@@ -105,8 +117,8 @@ fn generated_config_passes_singbox_check() {
             main_port: DEFAULT_MAIN_PORT,
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             custom_domains: domains,
-            proxy_all_google: dns_redirect && !antigravity_magicdns,
-            antigravity_magicdns,
+            proxy_all_google,
+            smart_dns,
             ads: None,
             dns_in,
             dns_redirect,
@@ -164,7 +176,7 @@ fn generated_config_passes_singbox_check() {
         antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
         custom_domains: &custom,
         proxy_all_google: true,
-        antigravity_magicdns: false,
+        smart_dns: &SmartDns::default(),
         ads: Some((&srs_str, &allow)),
         dns_in: true,
         dns_redirect: true,
@@ -222,7 +234,7 @@ fn write_and_check_supports_relative_paths_and_custom_logs_dir() {
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             custom_domains: &[],
             proxy_all_google: false,
-            antigravity_magicdns: false,
+            smart_dns: &SmartDns::default(),
             ads: None,
             dns_in: false,
             dns_redirect: false,

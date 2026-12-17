@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hop_core::profile::ImportOutcome;
-use hop_core::settings::{CheckTargets, DomainPresets, parse_custom_domains};
+use hop_core::profile::{HopProfile, ImportOutcome};
+use hop_core::settings::{CheckTargets, DomainPresets, SmartDns, parse_custom_domains};
 use hop_core::{Core, UserConfig};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, LRESULT,
@@ -27,6 +27,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
+
+mod smart_dns;
 
 const OPENING: isize = -1;
 static HWND_OPEN: AtomicIsize = AtomicIsize::new(0);
@@ -54,7 +56,7 @@ const ID_CLEAR_PROXY: i32 = 118;
 const ID_IMPORT: i32 = 119;
 const ID_EXPORT: i32 = 120;
 const ID_PROXY_ALL_GOOGLE: i32 = 121;
-const ID_MAGICDNS: i32 = 122;
+const ID_SMART_DNS: i32 = 122;
 const WM_RESULT: u32 = WM_APP + 1;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 const WM_DETECT_RESULT: u32 = WM_APP + 3;
@@ -62,6 +64,15 @@ const WM_IMPORT_RESULT: u32 = WM_APP + 4;
 
 const BM_GETCHECK_MSG: u32 = 0x00F0;
 const BM_SETCHECK_MSG: u32 = 0x00F1;
+const EXPORT_DNS_NOTICE: &str =
+    "Даже без ссылок на серверы файл .hop содержит адрес Smart DNS. В адресе может быть личный идентификатор.";
+
+enum ImportResult {
+    Loaded(Result<HopProfile, String>),
+    Applied(Result<ImportOutcome, String>),
+}
+
+type PendingImport = Arc<Mutex<Option<ImportResult>>>;
 
 struct Ctx {
     core: Arc<Core>,
@@ -76,7 +87,8 @@ struct Ctx {
     preset_dev: HWND,
     preset_design: HWND,
     proxy_all_google: HWND,
-    magicdns: HWND,
+    smart_dns_btn: HWND,
+    smart_dns: SmartDns,
     domains: HWND,
     ads_allow: HWND,
     chk_anthropic: HWND,
@@ -94,7 +106,7 @@ struct Ctx {
     detect_snapshot: String,
     pending_result: Arc<Mutex<Option<Result<(), String>>>>,
     pending_detect: Arc<Mutex<Option<(Option<String>, String)>>>,
-    pending_import: Arc<Mutex<Option<Result<ImportOutcome, String>>>>,
+    pending_import: PendingImport,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -161,8 +173,10 @@ unsafe fn pick_hop_save(owner: HWND) -> Option<PathBuf> {
     }
 }
 
-unsafe fn reload_form_fields(c: &Ctx, cfg: &UserConfig) {
+unsafe fn reload_form_fields(c: &mut Ctx, cfg: &UserConfig) {
     unsafe {
+        c.smart_dns = cfg.smart_dns.clone();
+        set_text(c.smart_dns_btn, smart_dns::button_label(&c.smart_dns));
         set_text(c.udp, &cfg.udp_link);
         set_text(c.own, &cfg.own_link);
         set_text(c.proxy, &cfg.proxy_link);
@@ -174,8 +188,7 @@ unsafe fn reload_form_fields(c: &Ctx, cfg: &UserConfig) {
             (c.preset_gemini, cfg.presets.gemini),
             (c.preset_dev, cfg.presets.dev_ai),
             (c.preset_design, cfg.presets.design),
-            (c.proxy_all_google, cfg.proxy_all_google || cfg.antigravity_magicdns),
-            (c.magicdns, cfg.antigravity_magicdns),
+            (c.proxy_all_google, cfg.proxy_all_google),
             (c.chk_anthropic, cfg.check_targets.anthropic),
             (c.chk_openai, cfg.check_targets.openai),
             (c.chk_ag, cfg.check_targets.antigravity),
@@ -329,7 +342,7 @@ unsafe fn set_controls_enabled(c: &Ctx, on: bool) {
             c.preset_dev,
             c.preset_design,
             c.proxy_all_google,
-            c.magicdns,
+            c.smart_dns_btn,
             c.domains,
             c.ads_allow,
             c.chk_anthropic,
@@ -444,7 +457,8 @@ unsafe fn run(core: Arc<Core>, guard: &mut OpenGuard) -> windows::core::Result<(
             preset_dev: HWND::default(),
             preset_design: HWND::default(),
             proxy_all_google: HWND::default(),
-            magicdns: HWND::default(),
+            smart_dns_btn: HWND::default(),
+            smart_dns: SmartDns::default(),
             domains: HWND::default(),
             ads_allow: HWND::default(),
             chk_anthropic: HWND::default(),
@@ -517,6 +531,8 @@ unsafe fn run(core: Arc<Core>, guard: &mut OpenGuard) -> windows::core::Result<(
                             ID_IMPORT
                         } else if focus == ctx.export_btn {
                             ID_EXPORT
+                        } else if focus == ctx.smart_dns_btn {
+                            ID_SMART_DNS
                         } else {
                             ID_SAVE
                         };
@@ -542,6 +558,71 @@ unsafe fn ctx<'a>(hwnd: HWND) -> Option<&'a mut Ctx> {
     unsafe {
         let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ctx;
         p.as_mut()
+    }
+}
+
+fn run_import_step(
+    hwnd: HWND,
+    pending: PendingImport,
+    step: impl FnOnce() -> ImportResult + Send + 'static,
+) {
+    let raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        *pending.lock().unwrap() = Some(step());
+        let hwnd = HWND(raw as *mut _);
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_IMPORT_RESULT, WPARAM(0), LPARAM(0)) };
+    });
+}
+
+unsafe fn process_import_result(hwnd: HWND) {
+    unsafe {
+        let (result, err) = {
+            let Some(c) = ctx(hwnd) else { return };
+            let Some(result) = c.pending_import.lock().unwrap().take() else { return };
+            (result, c.err)
+        };
+        let applied = match result {
+            ImportResult::Loaded(Ok(profile)) => {
+                let dns = &profile.settings.smart_dns;
+                let confirmed = !dns.enabled || dns.custom_url.is_none() || MessageBoxW(
+                    Some(hwnd),
+                    w!("Этот профиль включает сторонний DNS-сервер. Он будет получать DNS-запросы для выбранных сервисов.\n\nПрименить профиль?"),
+                    w!("Импорт настроек Hop"),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                ) == IDYES;
+                if confirmed {
+                    let Some(c) = ctx(hwnd) else { return };
+                    let core = c.core.clone();
+                    let pending = c.pending_import.clone();
+                    set_text(err, "Применяю профиль .hop…");
+                    run_import_step(hwnd, pending, move || {
+                        let result = profile.to_json_pretty().and_then(|json| core.import_profile_str(&json));
+                        ImportResult::Applied(result.map_err(|e| e.to_string()))
+                    });
+                    return;
+                }
+                Err("Импорт отменён".into())
+            }
+            ImportResult::Loaded(Err(e)) => Err(e),
+            ImportResult::Applied(res) => res,
+        };
+
+        let Some(c) = ctx(hwnd) else { return };
+        c.saving = false;
+        set_controls_enabled(c, true);
+        match applied {
+            Ok(outcome) => {
+                let cfg = c.core.current_config();
+                reload_form_fields(c, &cfg);
+                let message = if outcome.servers_imported {
+                    "Профиль .hop импортирован и применён"
+                } else {
+                    "Настройки из .hop импортированы (текущие серверы сохранены)"
+                };
+                set_text(err, message);
+            }
+            Err(e) => set_text(err, &e),
+        }
     }
 }
 
@@ -683,16 +764,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 c.proxy_all_google = checkbox(
                     hwnd,
                     "Все сервисы Google через Hop",
-                    current.proxy_all_google || current.antigravity_magicdns,
+                    current.proxy_all_google,
                     (16, 230, 242, 20),
                     ID_PROXY_ALL_GOOGLE,
                 );
-                c.magicdns = checkbox(
+                c.smart_dns = current.smart_dns;
+                c.smart_dns_btn = child(
                     hwnd,
-                    "Google через MagicDNS",
-                    current.antigravity_magicdns,
-                    (266, 230, 238, 20),
-                    ID_MAGICDNS,
+                    w!("BUTTON"),
+                    smart_dns::button_label(&c.smart_dns),
+                    WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+                    0,
+                    (266, 228, 238, 24),
+                    ID_SMART_DNS,
                 );
 
                 child(
@@ -857,7 +941,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     pd_h,
                     pds_h,
                     proxy_all_google_h,
-                    magicdns_h,
                     ca_h,
                     co_h,
                     cag_h,
@@ -879,7 +962,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         c.preset_dev,
                         c.preset_design,
                         c.proxy_all_google,
-                        c.magicdns,
                         c.chk_anthropic,
                         c.chk_openai,
                         c.chk_ag,
@@ -891,15 +973,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if saving {
                     return LRESULT(0);
                 }
-                // MagicDNS использует все правила Google. При снятии общего
-                // флажка отключаем и зависимую настройку.
-                if id == ID_MAGICDNS && is_checked(magicdns_h) {
-                    SendMessageW(proxy_all_google_h, BM_SETCHECK_MSG, Some(WPARAM(1)), None);
-                } else if id == ID_PROXY_ALL_GOOGLE && !is_checked(proxy_all_google_h) {
-                    SendMessageW(magicdns_h, BM_SETCHECK_MSG, Some(WPARAM(0)), None);
-                }
                 if id == ID_CANCEL {
                     let _ = DestroyWindow(hwnd);
+                } else if id == ID_SMART_DNS {
+                    let Some(current) = ctx(hwnd).map(|c| c.smart_dns.clone()) else {
+                        return LRESULT(0);
+                    };
+                    match smart_dns::edit(hwnd, current) {
+                        Ok(Some(dns)) => {
+                            if let Some(c) = ctx(hwnd) {
+                                c.smart_dns = dns;
+                                set_text(c.smart_dns_btn, smart_dns::button_label(&c.smart_dns));
+                                set_text(err_h, "");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => set_text(err_h, "Не удалось открыть настройки Smart DNS"),
+                    }
                 } else if id == ID_CLEAR_OWN {
                     set_text(own_h, "");
                     set_text(err_h, "");
@@ -921,10 +1011,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let has_servers = !cur.own_link.trim().is_empty()
                         || !cur.udp_link.trim().is_empty()
                         || !cur.proxy_link.trim().is_empty();
+                    let has_custom_dns = cur.smart_dns.custom_url.is_some();
                     let include_servers = if has_servers {
+                        let mut prompt = String::from("Включить ссылки на серверы в файл .hop?\n\nДа — полный профиль (содержит ключи серверов).\nНет — только настройки, пресеты и домены.");
+                        if has_custom_dns {
+                            prompt.push_str("\n\n");
+                            prompt.push_str(EXPORT_DNS_NOTICE);
+                        }
+                        let prompt = wide(&prompt);
                         let choice = MessageBoxW(
                             Some(hwnd),
-                            w!("Включить ссылки на серверы в файл .hop?\n\nДа — полный профиль (содержит ключи серверов).\nНет — только настройки, пресеты и домены."),
+                            PCWSTR(prompt.as_ptr()),
                             w!("Экспорт настроек Hop"),
                             MB_YESNOCANCEL | MB_ICONQUESTION,
                         );
@@ -933,6 +1030,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                         choice == IDYES
                     } else {
+                        if has_custom_dns {
+                            let notice = wide(EXPORT_DNS_NOTICE);
+                            if MessageBoxW(
+                                Some(hwnd),
+                                PCWSTR(notice.as_ptr()),
+                                w!("Экспорт настроек Hop"),
+                                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+                            ) != IDOK
+                            {
+                                return LRESULT(0);
+                            }
+                        }
                         false
                     };
                     if let Some(path) = pick_hop_save(hwnd) {
@@ -943,21 +1052,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 } else if id == ID_IMPORT {
                     if let Some(path) = pick_hop_open(hwnd) {
-                        let (core, pending_import) = match ctx(hwnd) {
+                        let pending_import = match ctx(hwnd) {
                             Some(c) => {
                                 c.saving = true;
                                 set_controls_enabled(c, false);
-                                (c.core.clone(), c.pending_import.clone())
+                                c.pending_import.clone()
                             }
                             None => return LRESULT(0),
                         };
-                        set_text(err_h, "Импортирую профиль .hop…");
-                        let h = hwnd.0 as isize;
-                        std::thread::spawn(move || {
-                            let res = core.import_profile_from(&path).map_err(|e| e.to_string());
-                            *pending_import.lock().unwrap() = Some(res);
-                            let hw = HWND(h as *mut _);
-                            let _ = PostMessageW(Some(hw), WM_IMPORT_RESULT, WPARAM(0), LPARAM(0));
+                        set_text(err_h, "Читаю профиль .hop…");
+                        run_import_step(hwnd, pending_import, move || {
+                            ImportResult::Loaded(HopProfile::read_from_file(&path).map_err(|e| e.to_string()))
                         });
                     }
                 } else if id == ID_DETECT_PROXY && !detecting && IsWindowEnabled(detect_h).as_bool() {
@@ -1047,11 +1152,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         return LRESULT(0);
                     }
 
-                    let (core, pending) = {
+                    let (core, pending, smart_dns) = {
                         let Some(c) = ctx(hwnd) else { return LRESULT(0) };
                         c.saving = true;
                         set_controls_enabled(c, false);
-                        (c.core.clone(), c.pending_result.clone())
+                        (c.core.clone(), c.pending_result.clone(), c.smart_dns.clone())
                     };
                     set_text(err_h, "Проверяю конфигурацию…");
                     let h = hwnd.0 as isize;
@@ -1061,7 +1166,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         proxy_link,
                         presets,
                         proxy_all_google,
-                        antigravity_magicdns: is_checked(magicdns_h),
+                        smart_dns,
                         custom_domains,
                         ads_allow,
                         check_targets,
@@ -1104,28 +1209,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_IMPORT_RESULT => {
-                if let Some(c) = ctx(hwnd) {
-                    let Some(res) = c.pending_import.lock().unwrap().take() else {
-                        return LRESULT(0);
-                    };
-                    c.saving = false;
-                    set_controls_enabled(c, true);
-                    match res {
-                        Ok(outcome) => {
-                            let cfg = c.core.current_config();
-                            reload_form_fields(c, &cfg);
-                            let msg = if outcome.servers_imported {
-                                "Профиль .hop импортирован и применён"
-                            } else {
-                                "Настройки из .hop импортированы (текущие серверы сохранены)"
-                            };
-                            set_text(c.err, msg);
-                        }
-                        Err(e) => {
-                            set_text(c.err, &e);
-                        }
-                    }
-                }
+                process_import_result(hwnd);
                 LRESULT(0)
             }
             WM_DETECT_RESULT => {

@@ -111,7 +111,7 @@ pub(crate) fn start_with_ports(
     antigravity_port: Arc<AtomicU16>,
     custom_domains: Arc<Mutex<Vec<String>>>,
     proxy_all_google: Arc<AtomicBool>,
-    antigravity_magicdns: Arc<AtomicBool>,
+    smart_google: Arc<AtomicBool>,
 ) -> Option<SniServer> {
     start_on_with_ports(
         LOCAL_IP,
@@ -120,7 +120,7 @@ pub(crate) fn start_with_ports(
         antigravity_port,
         custom_domains,
         proxy_all_google,
-        antigravity_magicdns,
+        smart_google,
     )
 }
 
@@ -131,7 +131,7 @@ fn start_on_with_ports(
     antigravity_port: Arc<AtomicU16>,
     custom_domains: Arc<Mutex<Vec<String>>>,
     proxy_all_google: Arc<AtomicBool>,
-    antigravity_magicdns: Arc<AtomicBool>,
+    smart_google: Arc<AtomicBool>,
 ) -> Option<SniServer> {
     let listener = match TcpListener::bind((ip, port)) {
         Ok(l) => l,
@@ -180,7 +180,7 @@ fn start_on_with_ports(
                     let main_p = main_port.clone();
                     let antigravity_p = antigravity_port.clone();
                     let all_google = proxy_all_google.clone();
-                    let magic = antigravity_magicdns.clone();
+                    let magic = smart_google.clone();
                     let conns_c = conns2.clone();
                     let stop_c = stop2.clone();
                     std::thread::spawn(move || {
@@ -194,7 +194,8 @@ fn start_on_with_ports(
                             upstream_port(
                                 host,
                                 &domains,
-                                all_google.load(Ordering::Relaxed) || magic.load(Ordering::Relaxed),
+                                all_google.load(Ordering::Relaxed)
+                                    || (magic.load(Ordering::Relaxed) && !crate::singbox_config::is_youtube(host)),
                                 main_p.load(Ordering::Relaxed),
                                 antigravity_p.load(Ordering::Relaxed),
                             )

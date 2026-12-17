@@ -39,6 +39,19 @@ pub struct RedactSecrets {
 }
 
 impl RedactSecrets {
+    pub fn with_smart_dns(mut self, dns: &crate::settings::SmartDns) -> Self {
+        if let Some(raw) = &dns.custom_url {
+            self.exact.insert(0, raw.clone());
+            if let Ok(url) = dns.endpoint() {
+                if let Some(host) = url.host_str() {
+                    self.hosts.push(host.into());
+                }
+                self.exact.push(url.path().to_owned());
+            }
+        }
+        self
+    }
+
     pub fn from_runtime(servers: &Servers, clash_secret: &str) -> Self {
         let mut exact = HashSet::new();
         let mut hosts = HashSet::new();
@@ -1052,7 +1065,7 @@ pub fn build_report(shared: &Shared) -> String {
     let snap = shared.state.snapshot();
     let settings = shared.settings.lock().unwrap().clone();
     let servers = shared.servers.lock().unwrap().clone();
-    let secrets = RedactSecrets::from_runtime(&servers, &shared.secret);
+    let secrets = RedactSecrets::from_runtime(&servers, &shared.secret).with_smart_dns(&settings.smart_dns);
 
     let mut ports = check_ports(
         settings.main_port,
@@ -1094,7 +1107,7 @@ pub fn build_report(shared: &Shared) -> String {
     let tcp_configured = if servers.own.is_some() { "настроен" } else { "не задан" };
     let udp_configured = if servers.own_udp.is_some() { "настроен" } else { "не задан" };
     let proxy_configured = if servers.proxy.is_some() { "настроен" } else { "не задан" };
-    let magicdns_configured = if settings.antigravity_magicdns { "включён" } else { "выключен" };
+    let magicdns_configured = if settings.smart_dns.enabled { "включён" } else { "выключен" };
 
     let sysproxy_status = if !shared.platform.supports_sysproxy() {
         "не поддерживается на этой ОС".to_string()
@@ -1157,7 +1170,7 @@ pub fn build_report(shared: &Shared) -> String {
     out.push_str(&format!("TCP-сервер: {tcp_configured}\n"));
     out.push_str(&format!("UDP-сервер: {udp_configured}\n"));
     out.push_str(&format!("Сторонний прокси: {proxy_configured}\n"));
-    out.push_str(&format!("Режим Google через MagicDNS в настройках: {magicdns_configured}\n"));
+    out.push_str(&format!("Smart DNS в настройках: {magicdns_configured}\n"));
     if servers.own.is_some() {
         out.push_str(&format!("Проверка TCP: {}\n", format_check_summary(snap.own_check)));
     }
@@ -1254,6 +1267,17 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn hides_custom_doh_host_and_path() {
+        let dns = crate::settings::SmartDns {
+            custom_url: Some("https://my.dns.example:8443/personal-id/query".into()),
+            ..Default::default()
+        };
+        let secrets = RedactSecrets::default().with_smart_dns(&dns);
+        let result = sanitize_text("https://my.dns.example:8443/personal-id/query my.dns.example /personal-id/query", &secrets);
+        assert!(!result.contains("personal-id") && !result.contains("my.dns.example"));
     }
 
     #[test]
@@ -1471,7 +1495,7 @@ mod tests {
             sni_up: AtomicBool::new(false),
             custom_domains: Arc::new(Mutex::new(Vec::new())),
             proxy_all_google: Arc::new(AtomicBool::new(false)),
-            antigravity_magicdns: Arc::new(AtomicBool::new(false)),
+            smart_google: Arc::new(AtomicBool::new(false)),
             sni_main_port: Arc::new(std::sync::atomic::AtomicU16::new(1400)),
             sni_antigravity_port: Arc::new(std::sync::atomic::AtomicU16::new(1414)),
             supervisor: OnceLock::new(),

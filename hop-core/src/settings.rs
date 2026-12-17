@@ -99,6 +99,90 @@ impl CheckTargets {
     }
 }
 
+
+/// Smart DNS uses the selected relay for both the DoH query and the TLS connection.
+/// Keep only the provider choice: MagicDNS gateway IPs come from live DNS answers.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmartDns {
+    pub enabled: bool,
+    pub custom_url: Option<String>,
+    pub google: bool,
+    pub openai: bool,
+    pub claude: bool,
+}
+
+impl std::fmt::Debug for SmartDns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmartDns")
+            .field("enabled", &self.enabled)
+            .field("custom", &self.custom_url.is_some())
+            .field("google", &self.google)
+            .field("openai", &self.openai)
+            .field("claude", &self.claude)
+            .finish()
+    }
+}
+
+impl Default for SmartDns {
+    fn default() -> Self {
+        Self { enabled: false, custom_url: None, google: true, openai: false, claude: false }
+    }
+}
+
+impl SmartDns {
+    pub fn active_google(&self) -> bool {
+        self.enabled && self.google
+    }
+
+    pub fn url(&self) -> &str {
+        self.custom_url.as_deref().unwrap_or("https://dns.magicdns.ru/dns-query")
+    }
+
+    /// Use the same URL in the relay health check and in sing-box. Never echo it
+    /// in errors: a provider may encode an account identifier in the path.
+    pub fn endpoint(&self) -> Result<url::Url> {
+        let raw = self.url();
+        let invalid = || anyhow::anyhow!(
+            "Укажите HTTPS-адрес Smart DNS с путём, например https://dns.example.org/dns-query. Уберите логин, пароль, параметры и фрагмент."
+        );
+        if raw.len() > 2048 || raw.contains('\\') || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !raw.starts_with("https://") || !raw.is_ascii()
+        {
+            return Err(invalid());
+        }
+        let (authority, path) = raw[8..].split_once('/').ok_or_else(invalid)?;
+        let url = url::Url::parse(raw).map_err(|_| invalid())?;
+        if authority.is_empty() || authority.contains('@') || !url.has_host() || url.port() == Some(0) || url.path() == "/"
+            || url.query().is_some() || url.fragment().is_some()
+            || !url.username().is_empty() || url.password().is_some()
+            || url.path().strip_prefix('/') != Some(path)
+        {
+            return Err(invalid());
+        }
+        Ok(url)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.enabled && !(self.google || self.openai || self.claude) {
+            bail!("Выберите хотя бы один сервис для Smart DNS");
+        }
+        self.endpoint()?;
+        Ok(())
+    }
+}
+
+// Local builds before Smart DNS stored just antigravity_magicdns: true/false.
+fn read_smart_dns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SmartDns, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value { Options(SmartDns), Legacy(bool) }
+    Ok(match Value::deserialize(d)? {
+        Value::Options(options) => options,
+        Value::Legacy(enabled) => SmartDns { enabled, ..Default::default() },
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -113,8 +197,8 @@ pub struct Settings {
     pub presets: DomainPresets,
     /// Направлять все известные домены Google через Hop.
     pub proxy_all_google: bool,
-    /// Использовать MagicDNS для Google через собственные выходы UDP и TCP.
-    pub antigravity_magicdns: bool,
+    #[serde(alias = "antigravity_magicdns", deserialize_with = "read_smart_dns")]
+    pub smart_dns: SmartDns,
     /// Дополнительные пользовательские домены (суффиксы), направляемые через прокси.
     pub custom_domains: Vec<String>,
     /// Какие сервисы проверять для статуса выхода.
@@ -141,7 +225,7 @@ impl Default for Settings {
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             presets: DomainPresets::default(),
             proxy_all_google: false,
-            antigravity_magicdns: false,
+            smart_dns: SmartDns::default(),
             custom_domains: Vec::new(),
             check_targets: CheckTargets::default(),
             ads_block: false,
@@ -193,9 +277,10 @@ impl Servers {
     }
 }
 
-pub fn validate_antigravity_magicdns(enabled: bool, has_relay: bool) -> Result<()> {
-    if enabled && !has_relay {
-        bail!("Для режима Google через MagicDNS нужен свой сервер UDP или TCP");
+pub fn validate_smart_dns(smart_dns: &SmartDns, has_relay: bool) -> Result<()> {
+    smart_dns.validate()?;
+    if smart_dns.enabled && !has_relay {
+        bail!("Для Smart DNS нужен свой сервер UDP или TCP");
     }
     Ok(())
 }
@@ -425,6 +510,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_magicdns_migrates_to_google_only() {
+        let settings: Settings = serde_json::from_str(r#"{"antigravity_magicdns":true}"#).unwrap();
+        assert!(settings.smart_dns.active_google());
+        assert!(!settings.smart_dns.claude && !settings.smart_dns.openai);
+        assert_eq!(settings.smart_dns.url(), "https://dns.magicdns.ru/dns-query");
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(!json.contains("antigravity_magicdns"));
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), settings);
+    }
+
+    #[test]
+    fn validate_smart_dns_url_and_selection() {
+        let mut dns = SmartDns { enabled: true, google: false, ..Default::default() };
+        assert!(dns.validate().is_err());
+        dns.openai = true;
+        for raw in [
+            "", "http://example.net/query", "https://example.net:0/query",
+            "https://example.net", "https:///example.net/query", "https://user@host/path",
+            "https://host/path?token=secret", "https://host/path#tag", "https://host/../query",
+            "https://host/a b", "file://host/path", "https://host/a\nb",
+        ] {
+            dns.custom_url = Some(raw.into());
+            assert!(dns.validate().is_err(), "{raw}");
+        }
+        dns.custom_url = Some("https://dns.example.net:8443/user123/dns-query".into());
+        assert_eq!(dns.endpoint().unwrap().port(), Some(8443));
+        assert!(!format!("{dns:?}").contains("user123"));
+    }
+
+    #[test]
     fn defaults_and_partial_json() {
         let s: Settings = serde_json::from_str(r#"{"exit":"own","check_interval_sec":30}"#).unwrap();
         assert!(s.system_proxy);
@@ -435,7 +550,7 @@ mod tests {
         assert_eq!(s.check_targets, CheckTargets::default());
         assert_eq!(s.presets, DomainPresets::default());
         assert!(!s.ads_block);
-        assert!(!s.antigravity_magicdns);
+        assert!(!s.smart_dns.enabled);
         assert_eq!(
             s.ads_allow,
             vec![

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::hy2::Hy2Link;
 use crate::paths::CorePaths;
 use crate::proxy_link::ProxyLink;
-use crate::settings::write_atomic;
+use crate::settings::{SmartDns, validate_smart_dns, write_atomic};
 use crate::state::ExitKind;
 use crate::trojan::TcpLink;
 
@@ -39,6 +39,210 @@ pub const OPENAI: &[&str] = &[
     "oaistatic.com",
     "oaiusercontent.com",
 ];
+// Домены сайта, API и медиа из политики YouTube в Hop для Android.
+pub const YOUTUBE_HOSTS: &[&str] = &[
+    "wide-youtube.l.google.com",
+    "youtube-ui.l.google.com",
+    "youtube.clients6.google.com",
+    "youtube.googleapis.com",
+    "youtube.l.google.com",
+    "youtube.mtls.googleapis.com",
+    "youtubeanalytics.googleapis.com",
+    "youtubeembeddedplayer.googleapis.com",
+    "youtubei.clients6.google.com",
+    "youtubei.googleapis.com",
+    "youtubei.mtls.googleapis.com",
+    "youtubereporting.googleapis.com",
+    "yt3.ggpht.cn",
+    "yt3.ggpht.com",
+    "yt3.googleusercontent.com",
+    "yt4.ggpht.com",
+];
+pub const YOUTUBE_SUFFIXES: &[&str] = &[
+    "googlevideo.com",
+    "withyoutube.com",
+    "youtu.be",
+    "youtube",
+    "youtube-nocookie.com",
+    "youtube.ae",
+    "youtube.al",
+    "youtube.am",
+    "youtube.at",
+    "youtube.az",
+    "youtube.ba",
+    "youtube.be",
+    "youtube.bg",
+    "youtube.bh",
+    "youtube.bo",
+    "youtube.by",
+    "youtube.ca",
+    "youtube.cat",
+    "youtube.ch",
+    "youtube.cl",
+    "youtube.co",
+    "youtube.co.ae",
+    "youtube.co.at",
+    "youtube.co.cr",
+    "youtube.co.hu",
+    "youtube.co.id",
+    "youtube.co.il",
+    "youtube.co.in",
+    "youtube.co.jp",
+    "youtube.co.ke",
+    "youtube.co.kr",
+    "youtube.co.ma",
+    "youtube.co.nz",
+    "youtube.co.th",
+    "youtube.co.tz",
+    "youtube.co.ug",
+    "youtube.co.uk",
+    "youtube.co.ve",
+    "youtube.co.za",
+    "youtube.co.zw",
+    "youtube.com",
+    "youtube.com.ar",
+    "youtube.com.au",
+    "youtube.com.az",
+    "youtube.com.bd",
+    "youtube.com.bh",
+    "youtube.com.bo",
+    "youtube.com.br",
+    "youtube.com.by",
+    "youtube.com.co",
+    "youtube.com.do",
+    "youtube.com.ec",
+    "youtube.com.ee",
+    "youtube.com.eg",
+    "youtube.com.es",
+    "youtube.com.gh",
+    "youtube.com.gr",
+    "youtube.com.gt",
+    "youtube.com.hk",
+    "youtube.com.hn",
+    "youtube.com.hr",
+    "youtube.com.jm",
+    "youtube.com.jo",
+    "youtube.com.kw",
+    "youtube.com.lb",
+    "youtube.com.lv",
+    "youtube.com.ly",
+    "youtube.com.mk",
+    "youtube.com.mt",
+    "youtube.com.mx",
+    "youtube.com.my",
+    "youtube.com.ng",
+    "youtube.com.ni",
+    "youtube.com.om",
+    "youtube.com.pa",
+    "youtube.com.pe",
+    "youtube.com.ph",
+    "youtube.com.pk",
+    "youtube.com.pt",
+    "youtube.com.py",
+    "youtube.com.qa",
+    "youtube.com.ro",
+    "youtube.com.sa",
+    "youtube.com.sg",
+    "youtube.com.sv",
+    "youtube.com.tn",
+    "youtube.com.tr",
+    "youtube.com.tw",
+    "youtube.com.ua",
+    "youtube.com.uy",
+    "youtube.com.ve",
+    "youtube.cr",
+    "youtube.cz",
+    "youtube.de",
+    "youtube.dk",
+    "youtube.ee",
+    "youtube.es",
+    "youtube.fi",
+    "youtube.fr",
+    "youtube.ge",
+    "youtube.gr",
+    "youtube.gt",
+    "youtube.hk",
+    "youtube.hr",
+    "youtube.hu",
+    "youtube.ie",
+    "youtube.in",
+    "youtube.iq",
+    "youtube.is",
+    "youtube.it",
+    "youtube.jo",
+    "youtube.jp",
+    "youtube.kr",
+    "youtube.kz",
+    "youtube.la",
+    "youtube.lk",
+    "youtube.lt",
+    "youtube.lu",
+    "youtube.lv",
+    "youtube.ly",
+    "youtube.ma",
+    "youtube.md",
+    "youtube.me",
+    "youtube.mk",
+    "youtube.mn",
+    "youtube.mx",
+    "youtube.my",
+    "youtube.ng",
+    "youtube.ni",
+    "youtube.nl",
+    "youtube.no",
+    "youtube.pa",
+    "youtube.pe",
+    "youtube.ph",
+    "youtube.pk",
+    "youtube.pl",
+    "youtube.pr",
+    "youtube.pt",
+    "youtube.qa",
+    "youtube.ro",
+    "youtube.rs",
+    "youtube.ru",
+    "youtube.sa",
+    "youtube.se",
+    "youtube.sg",
+    "youtube.si",
+    "youtube.sk",
+    "youtube.sn",
+    "youtube.soy",
+    "youtube.sv",
+    "youtube.tn",
+    "youtube.tv",
+    "youtube.ua",
+    "youtube.ug",
+    "youtube.uy",
+    "youtube.vn",
+    "youtubeeducation.com",
+    "youtubefanfest.com",
+    "youtubegaming.com",
+    "youtubego.co.id",
+    "youtubego.co.in",
+    "youtubego.com",
+    "youtubego.com.br",
+    "youtubego.id",
+    "youtubego.in",
+    "youtubekids.com",
+    "youtubemobilesupport.com",
+    "yt.be",
+    "ytimg.com",
+];
+
+pub const YOUTUBE_LOGIN_HOST: &str = "accounts.youtube.com";
+
+pub fn is_youtube(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    host != YOUTUBE_LOGIN_HOST
+        && (YOUTUBE_HOSTS.contains(&host.as_str())
+            || YOUTUBE_SUFFIXES.iter().any(|suffix| matches_suffix(&host, suffix)))
+}
+
+fn matches_suffix(host: &str, suffix: &str) -> bool {
+    host == suffix || host.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 pub const ANTIGRAVITY_SUFFIXES: &[&str] = &[
     "antigravity.google",
     "antigravity.google.com",
@@ -105,7 +309,7 @@ pub(crate) const GOOGLE_ACCOUNT_HOSTS: &[&str] = &[
     "oauth2.googleapis.com",
     "oauth2.mtls.googleapis.com",
     "openidconnect.googleapis.com",
-    "accounts.youtube.com",
+    YOUTUBE_LOGIN_HOST,
     "accounts.blogger.com",
 ];
 // Эти суффиксы действуют только на входе Antigravity. В PAC остаются правила выше.
@@ -228,7 +432,7 @@ pub(crate) fn google_dns_bypass(host: &str) -> bool {
     GOOGLE_DNS_BYPASS_HOSTS.contains(&host)
         || GOOGLE_DNS_BYPASS_SUFFIXES
             .iter()
-            .any(|&suffix| host == suffix || host.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.')))
+            .any(|suffix| matches_suffix(host, suffix))
 }
 
 pub(crate) struct GoogleDomains {
@@ -285,7 +489,7 @@ pub struct Options<'a> {
     pub custom_domains: &'a [String],
     /// Направлять все известные домены Google через селектор Antigravity.
     pub proxy_all_google: bool,
-    pub antigravity_magicdns: bool,
+    pub smart_dns: &'a SmartDns,
     /// Блокировка рекламы: путь к списку (.srs) и исключения. None — выключена.
     pub ads: Option<(&'a str, &'a [String])>,
     /// Включать локальный DNS-сервер (127.0.0.2:53) и DoH-резолвер.
@@ -383,30 +587,118 @@ pub fn strict_fallback(link: &TcpLink, port: u16, interface: Option<&str>) -> Re
 
 pub(crate) const MAGIC_SELECTOR: &str = "magic-auto";
 
-fn add_magic_routes(rules: &mut Vec<Value>, domains: &[String], suffixes: &[String]) {
-    // Сохраняем TLS клиента. Подмена фиксированного IP не нужна: адреса
-    // обычных серверов и шлюзов выбирает сам DNS по каждому имени.
-    for host in ANTIGRAVITY_API.iter().chain(GEMINI_WEB).chain(GOOGLE_ACCOUNT_HOSTS)
-        .copied().chain([GOOGLE_USERINFO])
-    {
+const SMART_DNS_SERVER: &str = "smart-dns";
+const SMART_DNS_TARGETS: &str = "smart-dns-targets";
+const SMART_DNS_GOOGLE: &str = "smart-dns-google";
+const ANY_IP: &[&str] = &["0.0.0.0/0", "::/0"];
+
+fn host_match(domains: impl Iterator<Item = String>, suffixes: &[&str]) -> Value {
+    json!({
+        "domain": include_absolute_dns_names(domains),
+        "domain_suffix": include_absolute_dns_names(suffixes.iter().copied().map(str::to_owned))
+    })
+}
+
+fn google_match() -> Value {
+    let google = google_domains();
+    json!({
+        "domain": include_absolute_dns_names(google.exact.iter().copied().map(str::to_owned)),
+        "domain_suffix": include_absolute_dns_names(google.suffixes.iter().copied().map(str::to_owned))
+    })
+}
+
+fn inline_rule_set(tag: &str, rules: Vec<Value>) -> Value {
+    json!({ "type": "inline", "tag": tag, "rules": rules })
+}
+
+fn add_smart_dns_rule_sets(rule_sets: &mut Vec<Value>, smart: &SmartDns, google: &Value) {
+    let mut targets = Vec::new();
+    if smart.active_google() {
+        let mut youtube = host_match(YOUTUBE_HOSTS.iter().copied().map(str::to_owned), YOUTUBE_SUFFIXES);
+        youtube["invert"] = json!(true);
+        let rules = vec![
+            json!({ "domain": [YOUTUBE_LOGIN_HOST, format!("{YOUTUBE_LOGIN_HOST}.")] }),
+            json!({ "type": "logical", "mode": "and", "rules": [google, youtube] }),
+        ];
+        // Inline rule-sets cannot refer to other rule-sets.
+        rule_sets.push(inline_rule_set(SMART_DNS_GOOGLE, rules.clone()));
+        targets.extend(rules);
+    }
+    for (selected, suffixes) in [(smart.openai, OPENAI), (smart.claude, ANTHROPIC)] {
+        if selected {
+            targets.push(host_match(std::iter::empty(), suffixes));
+        }
+    }
+    rule_sets.push(inline_rule_set(SMART_DNS_TARGETS, targets));
+}
+
+fn add_smart_dns_routes(rules: &mut Vec<Value>, smart: &SmartDns) {
+    let mut known_hosts = BTreeSet::new();
+    if smart.active_google() {
+        known_hosts.extend(antigravity_exact_hosts().iter().map(String::as_str));
+        known_hosts.extend(google_domains().exact.iter().copied());
+        known_hosts.extend(GEMINI_WEB.iter().copied());
+        known_hosts.extend(["www.google.com", "mail.google.com", GOOGLE_USERINFO]);
+        known_hosts.retain(|host| !is_youtube(host));
+    }
+    if smart.openai {
+        known_hosts.extend(OPENAI.iter().copied());
+        known_hosts.extend(["api.openai.com", "auth.openai.com", "platform.openai.com", "www.chatgpt.com"]);
+    }
+    if smart.claude {
+        known_hosts.extend(ANTHROPIC.iter().copied());
+        known_hosts.extend(["api.anthropic.com", "console.anthropic.com", "a-cdn.claude.ai", "www.claude.ai"]);
+    }
+    // resolve в sing-box работает с адресом назначения. Для CONNECT по IP с
+    // известным SNI сначала восстанавливаем имя, сохраняя исходный TLS клиента.
+    for host in known_hosts {
         rules.push(json!({
-            "domain": [host, format!("{host}.")], "port": 443,
+            "type": "logical", "mode": "and",
+            "rules": [{"domain": [host, format!("{host}.")]}, {"port": 443, "ip_cidr": ANY_IP}],
             "action": "route-options", "override_address": host
         }));
     }
+    // Для остальных IP с распознанным именем выбранного сервиса resolve
+    // пропустил бы DNS и молча использовал исходный IP.
     rules.push(json!({
-        "domain": domains, "domain_suffix": suffixes,
-        "port": 443, "action": "resolve", "server": "ag-magic",
-        "strategy": "ipv4_only", "timeout": "6s", "disable_optimistic_cache": true
+        "type": "logical", "mode": "and",
+        "rules": [{"rule_set": SMART_DNS_TARGETS}, {"port": 443, "ip_cidr": ANY_IP}],
+        "action": "reject"
     }));
-    // Отказ resolve прерывает соединение до общего селектора.
     rules.push(json!({
-        "domain": domains, "domain_suffix": suffixes,
-        "port": 443, "outbound": MAGIC_SELECTOR
+        "type": "logical", "mode": "and",
+        "rules": [{"rule_set": SMART_DNS_TARGETS}, {"port": 443}],
+        "action": "resolve", "server": SMART_DNS_SERVER, "strategy": "ipv4_only",
+        "timeout": "6s", "disable_optimistic_cache": true
+    }));
+    // Ошибка resolve прерывает соединение до выбора обычного выхода.
+    rules.push(json!({
+        "type": "logical", "mode": "and",
+        "rules": [{"rule_set": SMART_DNS_TARGETS}, {"port": 443}],
+        "outbound": MAGIC_SELECTOR
     }));
 }
 
+fn smart_dns_server(endpoint: &url::Url) -> Value {
+    let host = endpoint.host_str().expect("validated Smart DNS endpoint");
+    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+    json!({
+        "type": "https", "tag": SMART_DNS_SERVER, "server": host,
+        "server_port": endpoint.port_or_known_default().expect("validated HTTPS endpoint"),
+        "path": endpoint.path(), "detour": MAGIC_SELECTOR,
+        "tls": {"enabled": true, "server_name": host}
+    })
+}
+
 pub fn build(o: &Options) -> Value {
+    let endpoint = o.smart_dns.enabled.then(|| {
+        o.smart_dns.endpoint().expect("validated Smart DNS endpoint")
+    });
+    build_config(o, endpoint.as_ref())
+}
+
+fn build_config(o: &Options, smart_endpoint: Option<&url::Url>) -> Value {
+    let smart = o.smart_dns;
     let mut inbounds = vec![
         mixed("main", o.main_port),
         mixed("antigravity-client", o.antigravity_port),
@@ -416,7 +708,17 @@ pub fn build(o: &Options) -> Value {
     }
     let mut outbounds = vec![];
     let mut group: Vec<&str> = vec![];
-    let mut rules = vec![json!({ "action": "sniff" })];
+    let mut rules = if smart.enabled {
+        // Для CONNECT по имени на HTTPS берём само имя назначения. Для IP
+        // распознаём SNI, чтобы исключения YouTube действовали и в этом случае.
+        vec![json!({
+            "type": "logical", "mode": "or",
+            "rules": [{"port": 443, "invert": true}, {"ip_cidr": ANY_IP}],
+            "action": "sniff"
+        })]
+    } else {
+        vec![json!({ "action": "sniff" })]
+    };
     if o.dns_in {
         rules.push(json!({ "inbound": "dns-in", "action": "hijack-dns" }));
     }
@@ -493,7 +795,7 @@ pub fn build(o: &Options) -> Value {
         }));
     }
 
-    if o.antigravity_magicdns {
+    if smart.enabled {
         // В отдельной группе не может оказаться сторонний прокси или прямой выход,
         // даже при ручном выборе прокси для остальных приложений.
         let relays: Vec<&str> = [ExitKind::OwnUdp, ExitKind::Own].into_iter()
@@ -505,28 +807,26 @@ pub fn build(o: &Options) -> Value {
         }));
     }
 
-    let google_exit = if o.antigravity_magicdns { MAGIC_SELECTOR } else { "antigravity" };
-    if o.proxy_all_google || o.antigravity_magicdns {
-        let google = google_domains();
-        let domains = include_absolute_dns_names(google.exact.iter().copied().map(str::to_owned));
-        let suffixes = include_absolute_dns_names(google.suffixes.iter().copied().map(str::to_owned));
-        if let Some((_, allow)) = o.ads {
-            // HTTP CONNECT и SOCKS могут передать имя без запроса к DNS Hop.
-            rules.push(json!({
-                "type": "logical",
-                "mode": "and",
-                "rules": google_ad_filters(json!({ "domain": domains, "domain_suffix": suffixes }), allow),
-                "action": "reject",
-            }));
-        }
-        if o.antigravity_magicdns {
-            add_magic_routes(&mut rules, &domains, &suffixes);
-        }
+    let google = (o.proxy_all_google || smart.active_google()).then(google_match);
+    if let Some((_, allow)) = o.ads
+        && let Some(google) = &google
+    {
+        // HTTP CONNECT и SOCKS могут передать имя без запроса к DNS Hop.
+        let matched = if o.proxy_all_google { google.clone() } else { json!({"rule_set": SMART_DNS_GOOGLE}) };
         rules.push(json!({
-            "domain": domains,
-            "domain_suffix": suffixes,
-            "outbound": google_exit,
+            "type": "logical",
+            "mode": "and",
+            "rules": google_ad_filters(matched, allow),
+            "action": "reject",
         }));
+    }
+    if smart.enabled {
+        add_smart_dns_routes(&mut rules, smart);
+    }
+    if o.proxy_all_google {
+        let mut matched = google.clone().expect("all Google enabled");
+        matched["outbound"] = json!("antigravity");
+        rules.push(matched);
     } else {
         rules.push(json!({
             "domain_suffix": include_absolute_dns_names(
@@ -550,7 +850,7 @@ pub fn build(o: &Options) -> Value {
             {"ip_cidr":["0.0.0.0/0","::/0"]},
             {"ip_is_private":true,"invert":true}
         ],
-        "outbound":google_exit
+        "outbound":"antigravity"
     }));
     rules.push(json!({ "inbound": "antigravity-client", "outbound": "direct" }));
     rules.push(json!({ "domain_suffix": ANTHROPIC, "outbound": "claude" }));
@@ -559,18 +859,21 @@ pub fn build(o: &Options) -> Value {
     rules.push(json!({
         "domain": exact_hosts,
         "domain_suffix": include_absolute_dns_names(ANTIGRAVITY_SUFFIXES.iter().copied().map(str::to_owned)),
-        "outbound": google_exit,
+        "outbound": "antigravity",
     }));
     if !o.custom_domains.is_empty() {
         rules.push(json!({ "domain_suffix": o.custom_domains, "outbound": "custom" }));
     }
 
-    let rule_sets: Vec<Value> = o
+    let mut rule_sets: Vec<Value> = o
         .ads
-        .filter(|_| o.dns_in || o.proxy_all_google || o.antigravity_magicdns)
+        .filter(|_| o.dns_in || google.is_some())
         .map(|(path, _)| json!({ "type": "local", "tag": "ads", "format": "binary", "path": path }))
         .into_iter()
         .collect();
+    if smart.enabled {
+        add_smart_dns_rule_sets(&mut rule_sets, smart, google.as_ref().unwrap_or(&Value::Null));
+    }
     let (mut dns_val, resolver_tag) = if o.dns_in {
         let ts_hosts: Vec<&str> = o
             .own
@@ -594,12 +897,8 @@ pub fn build(o: &Options) -> Value {
         )
     };
 
-    if o.antigravity_magicdns {
-        dns_val["servers"].as_array_mut().unwrap().push(json!({
-            "type": "https", "tag": "ag-magic", "server": "dns.magicdns.ru",
-            "path": "/dns-query", "detour": MAGIC_SELECTOR,
-            "tls": {"enabled": true, "server_name": "dns.magicdns.ru"}
-        }));
+    if let Some(endpoint) = smart_endpoint {
+        dns_val["servers"].as_array_mut().unwrap().push(smart_dns_server(endpoint));
     }
     json!({
         "log": { "level": "info", "output": "logs/sing-box.log", "timestamp": true },
@@ -622,52 +921,59 @@ pub fn build(o: &Options) -> Value {
     })
 }
 
-fn append_dns_redirect(
-    rules: &mut Vec<Value>,
-    domains: &impl serde::Serialize,
-    suffixes: &impl serde::Serialize,
-    suppressed_types: &[&str],
-) {
-    rules.push(json!({
-        "domain": domains,
-        "domain_suffix": suffixes,
-        "query_type": "A",
-        "action": "predefined",
-        "answer": [format!("*. 30 IN A {LOCAL_IP}")]
-    }));
-    let mut no_data = json!({
-        "domain": domains,
-        "domain_suffix": suffixes,
-        "action": "predefined"
-    });
+fn append_dns_redirect(rules: &mut Vec<Value>, mut matched: Value, suppressed_types: &[&str]) {
+    matched["action"] = json!("predefined");
+    let mut address = matched.clone();
+    address["query_type"] = json!("A");
+    address["answer"] = json!([format!("*. 30 IN A {LOCAL_IP}")]);
+    rules.push(address);
+
     if !suppressed_types.is_empty() {
-        no_data["query_type"] = json!(suppressed_types);
+        matched["query_type"] = json!(suppressed_types);
     }
-    rules.push(no_data);
+    rules.push(matched);
+}
+
+fn smart_dns_lookup() -> Value {
+    json!({
+        "type": "logical", "mode": "and",
+        "rules": [
+            {"rule_set": SMART_DNS_TARGETS},
+            {
+                "domain": GOOGLE_DNS_BYPASS_HOSTS,
+                "domain_suffix": GOOGLE_DNS_BYPASS_SUFFIXES,
+                "invert": true
+            }
+        ],
+        "server": SMART_DNS_SERVER, "timeout": "6s", "disable_optimistic_cache": true
+    })
 }
 
 /// Системный резолвер при `dns_in` не используется: если DNS системы указывает на Hop,
 /// получилась бы петля. Подмена ведёт на IPv4 и скрывает записи HTTPS/SVCB с ECH.
 fn dns(o: &Options, exact_hosts: &[String], ts_hosts: &[&str]) -> Value {
+    let smart = o.smart_dns;
     let ads = o.ads.map(|(_, allow)| allow);
     let mut rules = Vec::new();
     if !ts_hosts.is_empty() {
         rules.push(json!({ "domain": ts_hosts, "server": "ts-dns" }));
     }
     if o.dns_redirect {
-        if o.proxy_all_google || o.antigravity_magicdns {
+        let suppressed = &["AAAA", "HTTPS", "SVCB"];
+        if o.proxy_all_google || smart.active_google() {
             let google = google_domains();
+            let matched = json!({ "domain": google.exact, "domain_suffix": google.suffixes });
             if let Some(allow) = ads {
+                let ad_domains = if o.proxy_all_google {
+                    matched.clone()
+                } else {
+                    json!({"rule_set": SMART_DNS_GOOGLE})
+                };
                 // Исключение антирекламы пропускает Google к подмене DNS и маршруту Hop.
                 rules.push(json!({
-                    "type": "logical",
-                    "mode": "and",
-                    "rules": google_ad_filters(
-                        json!({ "domain": google.exact, "domain_suffix": google.suffixes }),
-                        allow,
-                    ),
-                    "action": "predefined",
-                    "rcode": "NXDOMAIN",
+                    "type": "logical", "mode": "and",
+                    "rules": google_ad_filters(ad_domains, allow),
+                    "action": "predefined", "rcode": "NXDOMAIN"
                 }));
             }
             rules.push(json!({
@@ -675,14 +981,14 @@ fn dns(o: &Options, exact_hosts: &[String], ts_hosts: &[&str]) -> Value {
                 "domain_suffix": GOOGLE_DNS_BYPASS_SUFFIXES,
                 "server": "doh",
             }));
-            append_dns_redirect(
-                &mut rules,
-                &google.exact,
-                &google.suffixes,
-                &["AAAA", "HTTPS", "SVCB"],
-            );
+            if o.proxy_all_google {
+                append_dns_redirect(&mut rules, matched, suppressed);
+            }
         }
-        // При включённом флажке это правило обрабатывает остальные типы записей этих API.
+        if smart.enabled {
+            append_dns_redirect(&mut rules, json!({"rule_set": SMART_DNS_TARGETS}), suppressed);
+            rules.push(smart_dns_lookup());
+        }
         rules.push(json!({
             "domain_suffix": ANTIGRAVITY_DIRECT_GOOGLEAPIS,
             "server": "doh",
@@ -694,13 +1000,24 @@ fn dns(o: &Options, exact_hosts: &[String], ts_hosts: &[&str]) -> Value {
             .copied()
             .chain(o.custom_domains.iter().map(String::as_str))
             .collect();
-        append_dns_redirect(&mut rules, &exact_hosts, &suffixes, &[]);
+        append_dns_redirect(&mut rules, json!({"domain": exact_hosts, "domain_suffix": suffixes}), &[]);
     }
     if let Some(allow) = ads {
-        if !allow.is_empty() {
+        if !allow.is_empty() && (o.dns_redirect || !smart.enabled) {
             rules.push(json!({ "domain_suffix": allow, "server": "doh" }));
         }
-        rules.push(json!({ "rule_set": "ads", "action": "predefined", "rcode": "NXDOMAIN" }));
+        if !allow.is_empty() && !o.dns_redirect && smart.enabled {
+            rules.push(json!({
+                "type": "logical", "mode": "and",
+                "rules": [{"rule_set": "ads"}, {"domain_suffix": allow, "invert": true}],
+                "action": "predefined", "rcode": "NXDOMAIN"
+            }));
+        } else {
+            rules.push(json!({ "rule_set": "ads", "action": "predefined", "rcode": "NXDOMAIN" }));
+        }
+    }
+    if !o.dns_redirect && smart.enabled {
+        rules.push(smart_dns_lookup());
     }
     let server = o.dns_server
         .map(str::trim)
@@ -731,15 +1048,26 @@ pub fn random_secret() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+pub fn validate_smart_dns_relays(
+    dns: &SmartDns,
+    own: Option<&TcpLink>,
+    udp: Option<&Hy2Link>,
+) -> Result<()> {
+    validate_smart_dns(dns, own.is_some() || udp.is_some())?;
+    if dns.enabled && (own.is_some_and(|link| {
+        let outbound = link.to_outbound();
+        outbound["tls"]["enabled"] != true || outbound["tls"]["insecure"] == true
+    }) || udp.is_some_and(|link| link.pubkeys.is_empty()))
+    {
+        bail!("Для Smart DNS нужна проверка TLS на своих серверах UDP и TCP.");
+    }
+    Ok(())
+}
+
 /// Построить конфиг и подставить путь к журналу `paths.sing_box_log()`,
 /// если `logs_dir` отличается от стандартного `<data_dir>/logs`.
 pub fn build_for_paths(o: &Options, paths: &CorePaths) -> Result<Value> {
-    crate::settings::validate_antigravity_magicdns(o.antigravity_magicdns, o.own.is_some() || o.own_udp.is_some())?;
-    if o.antigravity_magicdns && (o.own.is_some_and(|link| link.to_outbound()["tls"]["insecure"] == true)
-        || o.own_udp.is_some_and(|link| link.pubkeys.is_empty()))
-    {
-        bail!("Для MagicDNS нужна проверка TLS на своих серверах UDP и TCP.");
-    }
+    validate_smart_dns_relays(o.smart_dns, o.own, o.own_udp)?;
     if o.fallback.is_some() && [o.main_port, o.antigravity_port, o.proxy_check_port.unwrap_or(1412)]
         .contains(&ExitKind::Fallback.check_port())
     {
@@ -750,7 +1078,8 @@ pub fn build_for_paths(o: &Options, paths: &CorePaths) -> Result<Value> {
     }) {
         bail!("Адрес прокси совпадает со служебным портом Hop");
     }
-    let mut cfg = build(o);
+    let endpoint = o.smart_dns.enabled.then(|| o.smart_dns.endpoint()).transpose()?;
+    let mut cfg = build_config(o, endpoint.as_ref());
     if paths.logs_dir != paths.data_dir.join("logs") {
         let log_path = std::path::absolute(paths.sing_box_log())?;
         let Some(log_str) = log_path.to_str() else {
@@ -828,6 +1157,7 @@ mod tests {
     }
 
     fn base_opts<'a>() -> Options<'a> {
+        static DISABLED: LazyLock<SmartDns> = LazyLock::new(SmartDns::default);
         Options {
             own: None,
             own_udp: None,
@@ -841,7 +1171,7 @@ mod tests {
             antigravity_port: DEFAULT_ANTIGRAVITY_PORT,
             custom_domains: &[],
             proxy_all_google: false,
-            antigravity_magicdns: false,
+            smart_dns: &DISABLED,
             ads: None,
             dns_in: false,
             dns_redirect: false,
@@ -850,44 +1180,114 @@ mod tests {
         }
     }
 
-    #[test]
-    fn magic_dns_resolves_google_and_login_after_probes_before_selectors() {
-        let server = link();
-        for all in [true, false] {
-            let mut opts = Options {
-                own: Some(&server), fallback: Some(&server), dns_in: true, dns_redirect: true,
-                proxy_all_google: all, antigravity_magicdns: true, ..base_opts()
+    fn matches_test_domain(rule: &Value, host: &str) -> bool {
+        let matches = if let Some(rules) = rule["rules"].as_array() {
+            assert_eq!(rule["mode"], "and");
+            rules.iter().all(|rule| matches_test_domain(rule, host))
+        } else {
+            let matches_any = |field: &str, is_match: fn(&str, &str) -> bool| {
+                rule[field].as_array().is_some_and(|names| {
+                    names.iter().any(|name| is_match(host, name.as_str().unwrap()))
+                })
             };
-            let cfg = build(&opts);
-            let servers = &cfg["dns"]["servers"];
-            assert_eq!(servers.as_array().unwrap().last().unwrap()["detour"], MAGIC_SELECTOR);
-            assert_eq!(cfg["dns"]["final"], "doh");
-            let rules = cfg["route"]["rules"].as_array().unwrap();
-            let i = rules.iter().position(|r| r["server"] == "ag-magic").unwrap();
-            assert_eq!(rules[i]["action"], "resolve");
-            assert_eq!(rules[i]["port"], 443);
-            assert_eq!(rules[i+1]["outbound"], MAGIC_SELECTOR);
-            assert_eq!(rules[i+1]["domain"], rules[i]["domain"]);
-            assert_eq!(rules[i+1]["domain_suffix"], rules[i]["domain_suffix"]);
-            let google = google_domains();
-            let suffixes = rules[i]["domain_suffix"].as_array().unwrap();
-            for host in ["google.com", "googleapis.com", "googleusercontent.com", "google.co.uk"] {
-                assert!(suffixes.contains(&json!(host)));
+            matches_any("domain", |host, name| host == name) || matches_any("domain_suffix", matches_suffix)
+        };
+        matches != (rule["invert"] == true)
+    }
+
+    #[test]
+    fn smart_dns_targets_only_selected_services_and_excludes_youtube_except_login() {
+        let server = link();
+        let hosts = [
+            (["mail.google.com", "accounts.google.co.uk", "accounts.youtube.com.",
+              "oauth2.mtls.googleapis.com", "gemini.google.com", "www.googleapis.com"], 1),
+            (["api.openai.com", "auth.openai.com", "chatgpt.com.", "x.oaistatic.com",
+              "assets.oaiusercontent.com", "www.chatgpt.com"], 2),
+            (["claude.ai", "api.anthropic.com", "a-cdn.claude.ai", "claude.com",
+              "x.claudeusercontent.com", "www.clau.de"], 4),
+            (["www.youtube.com.br.", "r1.googlevideo.com", "youtubei.googleapis.com.",
+              "yt3.googleusercontent.com", "i.ytimg.com", "youtube.googleapis.com"], 0),
+        ];
+        for mask in 1..8 {
+            let smart = SmartDns {
+                enabled: true, google: mask & 1 != 0, openai: mask & 2 != 0, claude: mask & 4 != 0,
+                ..Default::default()
+            };
+            for proxy_all_google in [false, true] {
+                let cfg = build(&Options {
+                    own: Some(&server), fallback: Some(&server), dns_in: true,
+                    dns_redirect: true, proxy_all_google, smart_dns: &smart, ..base_opts()
+                });
+                let target = find(&cfg["route"], "rule_set", SMART_DNS_TARGETS).unwrap();
+                let targets = target["rules"].as_array().unwrap();
+                for (names, flag) in hosts {
+                    for host in names {
+                        assert_eq!(
+                            targets.iter().any(|rule| matches_test_domain(rule, host)),
+                            flag & mask != 0,
+                            "{host}, mask {mask}, all Google {proxy_all_google}"
+                        );
+                    }
+                }
+                let rules = cfg["route"]["rules"].as_array().unwrap();
+                let i = rules.iter().position(|r| r["server"] == SMART_DNS_SERVER).unwrap();
+                assert_eq!(rules[i]["action"], "resolve");
+                assert_eq!(rules[i]["rules"][1]["port"], 443);
+                assert_eq!(rules[i - 1]["action"], "reject");
+                assert_eq!(rules[i - 1]["rules"][1]["ip_cidr"], json!(ANY_IP));
+                assert_eq!(rules[i + 1]["outbound"], MAGIC_SELECTOR);
+                assert_eq!(rules[i + 1]["rules"], rules[i]["rules"]);
+                assert!(rules[..i].iter().any(|rule| rule["inbound"] == "chk-own"));
+                assert_eq!(
+                    rules[..i].iter().any(|rule| rule["override_address"] == YOUTUBE_LOGIN_HOST),
+                    smart.google
+                );
+                assert!(rules.iter().all(|rule| rule["override_address"] != "youtubei.googleapis.com"));
+                assert_eq!(
+                    rules.iter().filter(|rule| rule["outbound"] == MAGIC_SELECTOR).count(),
+                    1
+                );
+                assert_eq!(cfg["dns"]["final"], "doh");
+                let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+                assert!(dns_rules.iter().any(|rule| {
+                    rule["server"] == SMART_DNS_SERVER && rule["rules"][0]["rule_set"] == SMART_DNS_TARGETS
+                }));
             }
-            for host in ["gemini.google.com", "geminiweb-pa.clients6.google.com", "aicode.googleapis.com",
-                         "accounts.google.com", "oauth2.googleapis.com", GOOGLE_USERINFO] {
-                assert!(google.matches(host));
-                assert!(rules[..i].iter().any(|r| r["override_address"] == host));
-            }
-            assert!(!rules[..i].iter().any(|r| r["outbound"] == "fallback" && r.get("domain").is_some()));
-            for unrelated in ["api.openai.com", "api.anthropic.com", "google.com.example.org", "dns.magicdns.ru"] {
-                assert!(!google.matches(unrelated));
-            }
-            assert!(rules[..i].iter().any(|r| r["inbound"] == "chk-own"));
-            assert!(rules[i+2..].iter().any(|r| r["outbound"] == MAGIC_SELECTOR));
-            opts.antigravity_magicdns = false;
-            assert!(!build(&opts).to_string().contains("ag-magic"));
         }
+    }
+
+    #[test]
+    fn youtube_exception_matches_android_categories_and_dns_spelling() {
+        for host in [
+            "WWW.YouTube.com.BR.", "youtubei.mtls.googleapis.com", "yt3.ggpht.com",
+            "wide-youtube.l.google.com", "r1.googlevideo.com", "a.ytimg.com", "music.youtube.com",
+        ] {
+            assert!(is_youtube(host), "{host}");
+        }
+        for host in ["accounts.youtube.com.", "notyoutube.com", "youtube.com.example.org", "ggpht.com"] {
+            assert!(!is_youtube(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn smart_dns_custom_https_uses_its_path_port_tls_and_relay_with_dns_redirect_off() {
+        let server = link();
+        let smart = SmartDns {
+            enabled: true, google: false, openai: true,
+            custom_url: Some("https://doh.example.org:8443/tenant/dns-query".into()),
+            ..Default::default()
+        };
+        let cfg = build(&Options { own: Some(&server), dns_in: true, smart_dns: &smart, ..base_opts() });
+        let dns = find(&cfg["dns"], "servers", SMART_DNS_SERVER).unwrap();
+        assert_eq!(dns["type"], "https");
+        assert_eq!(dns["server"], "doh.example.org");
+        assert_eq!(dns["server_port"], 8443);
+        assert_eq!(dns["path"], "/tenant/dns-query");
+        assert_eq!(dns["tls"], json!({"enabled": true, "server_name": "doh.example.org"}));
+        assert_eq!(dns["detour"], MAGIC_SELECTOR);
+        assert_eq!(cfg["dns"]["rules"][0]["server"], SMART_DNS_SERVER);
+        assert!(find(&cfg["route"], "rule_set", SMART_DNS_GOOGLE).is_none());
+        assert!(find(&build(&base_opts())["dns"], "servers", SMART_DNS_SERVER).is_none());
     }
 
     #[test]
@@ -895,9 +1295,11 @@ mod tests {
         let tcp = link();
         let udp = crate::hy2::parse("hy2://pw@192.0.2.1:443?sni=example.org&pubkey-sha256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D").unwrap();
         let proxy = ProxyLink::parse("socks5://127.0.0.1:18888").unwrap();
+        let smart = SmartDns { enabled: true, ..Default::default() };
+        let disabled = SmartDns::default();
         let mut opts = Options {
             own: Some(&tcp), own_udp: Some(&udp), proxy: Some(&proxy), fallback: Some(&tcp),
-            antigravity_magicdns: true, default_exit: Some(ExitKind::Proxy), ..base_opts()
+            smart_dns: &smart, default_exit: Some(ExitKind::Proxy), ..base_opts()
         };
         for (has_udp, has_tcp, members) in [
             (true, true, json!(["own-udp", "own"])), (true, false, json!(["own-udp"])),
@@ -913,7 +1315,7 @@ mod tests {
             assert!(!SELECTORS.contains(&MAGIC_SELECTOR));
             assert_eq!(find(&c, "outbounds", "codex").unwrap()["default"], "proxy");
         }
-        opts.antigravity_magicdns = false;
+        opts.smart_dns = &disabled;
         assert!(!build(&opts).to_string().contains(MAGIC_SELECTOR));
     }
 

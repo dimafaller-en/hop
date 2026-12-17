@@ -19,7 +19,7 @@ use windows::Win32::Networking::WinSock::AF_INET;
 use crate::{netif, paths::Paths, supervisor::Job, sysproxy};
 
 /// Редкая проверка рабочего порта без входа. Обычные проверки каждого выхода
-/// специально обходят правила MagicDNS и не могут обнаружить его отказ.
+/// специально обходят правила Smart DNS и не могут обнаружить его отказ.
 pub fn monitor(core: std::sync::Weak<hop_core::Core>) {
     thread::spawn(move || {
         let mut state = None;
@@ -42,13 +42,13 @@ pub fn monitor(core: std::sync::Weak<hop_core::Core>) {
             if app.magic_probe_port() != Some(port) || !app.snapshot().singbox.ready { continue; }
             if ok {
                 if failures >= 2 {
-                    crate::toast("Antigravity через MagicDNS снова отвечает".into());
+                    crate::toast("Antigravity через Smart DNS снова отвечает".into());
                 }
                 failures = 0;
             } else {
                 failures = failures.saturating_add(1);
                 if failures == 2 {
-                    let msg = "Antigravity через MagicDNS не отвечает. Проверьте свои серверы UDP и TCP и доступ к MagicDNS.";
+                    let msg = "Antigravity через Smart DNS не отвечает. Проверьте подключение к серверам Hop и настройки Smart DNS.";
                     hop_core::applog::log(msg);
                     crate::toast(msg.into());
                 }
@@ -174,7 +174,13 @@ fn handle(action: &str, port: Option<String>) -> Result<()> {
     }
     let st = Settings::load(&Paths::resolve().to_core().settings());
     let mut report = hop_core::ag_diag::diagnose(port.unwrap_or(st.antigravity_port));
-    report["antigravity_magicdns"] = json!(st.antigravity_magicdns);
+    report["smart_dns"] = json!({
+        "enabled": st.smart_dns.enabled,
+        "provider": if st.smart_dns.custom_url.is_some() { "custom" } else { "magicdns" },
+        "google": st.smart_dns.google,
+        "openai": st.smart_dns.openai,
+        "claude": st.smart_dns.claude,
+    });
     report["windows"] = conflicts(&st).unwrap_or_else(|_| json!({"error":"unavailable"}));
     writeln!(std::io::stdout(), "{report}")?;
     Ok(())
