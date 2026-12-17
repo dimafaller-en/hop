@@ -537,6 +537,16 @@ impl Core {
         &self.shared.paths
     }
 
+    pub fn diagnostic_proxy_ports(&self) -> (u16, u16) {
+        let st = self.shared.settings.lock().unwrap();
+        (st.main_port, st.antigravity_port)
+    }
+
+    pub fn ai_live_routes(&self) -> Option<String> {
+        if !self.shared.state.snapshot().singbox.ready { return None; }
+        crate::ag_diag::live_routes(&self.shared.secret)
+    }
+
     pub fn magic_probe_port(&self) -> Option<u16> {
         let st = self.shared.settings.lock().unwrap();
         (st.smart_dns.active_google() && st.check_targets.antigravity).then_some(st.antigravity_port)

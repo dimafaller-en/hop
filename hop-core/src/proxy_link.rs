@@ -307,7 +307,7 @@ impl ProxyLink {
             .unwrap_or(false)
     }
 
-    /// JSON outbound для sing-box 1.14.4 с указанным тегом.
+    /// JSON outbound для sing-box 1.14.9 с указанным тегом.
     pub fn to_outbound(&self, tag: &str) -> Value {
         let effective_proto = match self.proto {
             ProxyProto::Auto => {

@@ -48,7 +48,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn is_dark_theme() -> bool {
+pub(crate) fn is_dark_theme() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(
             r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
@@ -59,11 +59,11 @@ fn is_dark_theme() -> bool {
         .unwrap_or(false)
 }
 
-fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+pub(crate) fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-fn apply_dark_titlebar(hwnd: HWND, dark: bool) {
+pub(crate) fn apply_dark_titlebar(hwnd: HWND, dark: bool) {
     if !dark {
         return;
     }
@@ -136,7 +136,7 @@ fn read_tail(path: &Path) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
-unsafe fn make_font(face: &str, px: i32) -> HFONT {
+pub(crate) unsafe fn make_font(face: &str, px: i32) -> HFONT {
     unsafe {
         let mut lf = LOGFONTW {
             lfHeight: -px,

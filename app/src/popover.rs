@@ -30,6 +30,7 @@ pub enum PopAction {
     ToggleAutorun,
     CheckNow,
     OpenSettings,
+    OpenDiagnostics,
     OpenLog,
     OpenConfig,
     CopyMainProxy,
@@ -181,7 +182,7 @@ fn compute_height(snap: &Snapshot, dpi: i32) -> i32 {
     h += 8 + 1 + 6; // divider
     h += 3 * 30; // sysproxy + ads + autorun
     h += 6 + 1 + 6; // divider
-    h += 3 * 30 + 30; // check+settings, log+folder, copy proxy ports, copy diagnostics
+    h += 4 * 30; // check+settings, log+folder, copy proxy ports, diagnostics+copy
     if snap.available_update.is_some() {
         h += 6 + 1 + 6 + 30; // divider + update row
     }
@@ -702,40 +703,38 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
         }
         y += proxy_row_h;
 
-        // Полноширинная строка: «Скопировать диагностику»
+        // Окно диагностики и быстрое копирование по-прежнему доступны по одному клику.
         let diag_h = s(30);
-        let dr = RECT { left: s(6), top: y, right: cw - s(6), bottom: y + diag_h };
-        let didx = c.hits.len();
-        let diag_enabled = !c.diag_busy;
-        c.hits.push(Hit { rect: dr, action: PopAction::CopyDiagnostics, enabled: diag_enabled });
-        if diag_enabled && prev_hover == Some(didx) {
-            fill_rect(hdc, dr, pal.hover);
-        }
-        SelectObject(hdc, f_reg.into());
-        draw_text_rect(
-            hdc,
-            "Скопировать диагностику",
-            RECT { left: pad_x, top: y, right: cw - pad_x - s(96), bottom: y + diag_h },
-            if diag_enabled { pal.text } else { pal.disabled },
-            DT_LEFT | DT_END_ELLIPSIS,
-        );
-        if c.diag_busy {
-            SelectObject(hdc, f_small.into());
-            draw_text_rect(
-                hdc,
-                "Сбор…",
-                RECT { left: cw - pad_x - s(96), top: y, right: cw - pad_x, bottom: y + diag_h },
-                pal.muted,
-                DT_RIGHT,
-            );
+        let copy_label = if c.diag_busy {
+            ("Собираю отчёт…", pal.muted)
         } else if c.diag_copied {
-            SelectObject(hdc, f_small.into());
+            ("Скопировано ✓", pal.green)
+        } else {
+            ("Скопировать отчёт", pal.text)
+        };
+        let diagnostics = [
+            ("Диагностика…", pal.text, PopAction::OpenDiagnostics, true),
+            (copy_label.0, copy_label.1, PopAction::CopyDiagnostics, !c.diag_busy),
+        ];
+        for (i, (label, color, action, enabled)) in diagnostics.into_iter().enumerate() {
+            let rect = RECT {
+                left: s(6) + (i as i32) * half,
+                top: y,
+                right: if i == 0 { s(6) + half } else { cw - s(6) },
+                bottom: y + diag_h,
+            };
+            let index = c.hits.len();
+            c.hits.push(Hit { rect, action, enabled });
+            if enabled && prev_hover == Some(index) {
+                fill_rect(hdc, rect, pal.hover);
+            }
+            SelectObject(hdc, f_reg.into());
             draw_text_rect(
                 hdc,
-                "Скопировано ✓",
-                RECT { left: cw - pad_x - s(96), top: y, right: cw - pad_x, bottom: y + diag_h },
-                pal.green,
-                DT_RIGHT,
+                label,
+                RECT { left: rect.left + s(8), right: rect.right - s(8), ..rect },
+                color,
+                DT_LEFT | DT_END_ELLIPSIS,
             );
         }
         y += diag_h;
@@ -980,6 +979,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     } else if matches!(
                         action,
                         PopAction::OpenSettings
+                            | PopAction::OpenDiagnostics
                             | PopAction::OpenLog
                             | PopAction::OpenConfig
                             | PopAction::OpenUpdate

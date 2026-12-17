@@ -76,7 +76,11 @@ pub enum Command {
     Disable,
     Uninstall,
     Logs { sing_box: bool, lines: usize },
-    Diag { copy: bool },
+    Diag {
+        copy: bool,
+        services: bool,
+        conflicts: bool,
+    },
     Copy(CopyTarget),
     Env { shell: EnvShell, unset: bool },
     Run { ag: bool, cmd: Vec<String> },
@@ -259,14 +263,22 @@ fn parse_logs(mut it: impl Iterator<Item = String>) -> Result<Command> {
 
 fn parse_diag(it: impl Iterator<Item = String>) -> Result<Command> {
     let mut copy = false;
+    let mut services = false;
+    let mut conflicts = false;
     for arg in it {
         match arg.as_str() {
             "--copy" => copy = true,
+            "--services" => services = true,
+            "--conflicts" => conflicts = true,
             "-h" | "--help" => return Ok(Command::Help),
             other => bail!("неизвестный флаг для `diag`: «{other}»"),
         }
     }
-    Ok(Command::Diag { copy })
+    Ok(Command::Diag {
+        copy,
+        services,
+        conflicts,
+    })
 }
 
 fn parse_copy(mut it: impl Iterator<Item = String>) -> Result<Command> {
@@ -436,7 +448,9 @@ pub fn help_text() -> String {
            hop enable|disable        Включить/выключить автозапуск systemd --user\n  \
            hop uninstall             Остановить и удалить службу, .desktop и конфиги Hop\n  \
            hop logs [--sing-box] [-n N]  Показать последние N строк журнала (по умолчанию 40)\n  \
-           hop diag [--copy]         Показать (или скопировать) обезличенную диагностику\n  \
+           hop diag [--copy]         Показать обезличенную диагностику\n  \
+           hop diag --services       Проверить сервисы через Hop и определить страну выхода\n  \
+           hop diag --conflicts      Проверить возможные конфликты прокси и портов\n  \
            hop copy [main|ag|diag]   Скопировать адрес прокси или диагностику в буфер\n  \
            hop env [--fish|--sh|--unset] Вывести переменные окружения для shell\n  \
            hop run [--ag] [--] <cmd...>  Запустить команду с переменными прокси Hop\n  \
@@ -446,6 +460,9 @@ pub fn help_text() -> String {
            hop install-desktop       Установить hop.desktop и вывести подсказку Hyprland/Omarchy\n  \
            hop -V, --version         Показать версию\n  \
            hop -h, --help            Показать эту справку\n\n\
+         Флаги диагностики можно сочетать, --copy копирует результат.\n\
+         Проверка сервисов занимает до 15 секунд.\n\
+\n\
          Smart DNS использует MagicDNS или HTTPS-адрес из --doh.\n\
          Выберите сервисы. --google включает и вход в аккаунт Google для YouTube.\n\
          Остальные DNS-запросы YouTube идут обычным путём.\n\
@@ -875,7 +892,11 @@ mod linux_exec {
             Command::Disable => cmd_service_action("disable"),
             Command::Uninstall => cmd_uninstall(),
             Command::Logs { sing_box, lines } => cmd_logs(sing_box, lines),
-            Command::Diag { copy } => cmd_diag(copy),
+            Command::Diag {
+                copy,
+                services,
+                conflicts,
+            } => cmd_diag(copy, services, conflicts),
             Command::Copy(target) => cmd_copy(target),
             Command::Env { shell, unset } => cmd_env(shell, unset),
             Command::Run { ag, cmd } => cmd_run(ag, cmd),
@@ -1310,9 +1331,29 @@ mod linux_exec {
         }
     }
 
-    fn cmd_diag(copy: bool) -> Result<()> {
+    fn cmd_diag(copy: bool, services: bool, conflicts: bool) -> Result<()> {
         let paths = LinuxPaths::resolve()?;
-        let report = build_diagnostics(&paths)?;
+        let report = if services || conflicts {
+            let daemon = try_fetch_state(&paths);
+            let mut sections = Vec::new();
+            if conflicts {
+                sections.push(crate::conflicts::report(&paths, daemon.as_ref()));
+            }
+            if services {
+                if let Some(state) = daemon.as_ref().filter(|s| s.snapshot.singbox.ready) {
+                    eprintln!("Проверяю сервисы через Hop. Это займёт до 15 секунд.");
+                    sections.push(hop_core::ag_diag::services_report(
+                        state.config.main_port,
+                        state.config.antigravity_port,
+                    ));
+                } else {
+                    sections.push("Проверка сервисов недоступна. Запустите демон Hop и дождитесь подключения sing-box.".to_owned());
+                }
+            }
+            format!("{}\n", sections.join("\n").trim_end())
+        } else {
+            build_diagnostics(&paths)?
+        };
         if copy {
             let outcome = clipboard::copy_text(&report);
             print_copy_outcome("диагностический отчёт", outcome)?;
@@ -1901,8 +1942,26 @@ mod tests {
             }
         );
 
-        assert_eq!(parse_args(["diag"]).unwrap(), Command::Diag { copy: false });
-        assert_eq!(parse_args(["diag", "--copy"]).unwrap(), Command::Diag { copy: true });
+        assert_eq!(
+            parse_args(["diag"]).unwrap(),
+            Command::Diag { copy: false, services: false, conflicts: false },
+        );
+        assert_eq!(
+            parse_args(["diag", "--copy"]).unwrap(),
+            Command::Diag { copy: true, services: false, conflicts: false },
+        );
+        assert_eq!(
+            parse_args(["diag", "--conflicts"]).unwrap(),
+            Command::Diag { copy: false, services: false, conflicts: true },
+        );
+        assert_eq!(
+            parse_args(["diag", "--services"]).unwrap(),
+            Command::Diag { copy: false, services: true, conflicts: false },
+        );
+        assert_eq!(
+            parse_args(["diag", "--services", "--conflicts", "--copy"]).unwrap(),
+            Command::Diag { copy: true, services: true, conflicts: true },
+        );
 
         assert_eq!(parse_args(["copy"]).unwrap(), Command::Copy(CopyTarget::Main));
         assert_eq!(parse_args(["copy", "ag"]).unwrap(), Command::Copy(CopyTarget::Ag));

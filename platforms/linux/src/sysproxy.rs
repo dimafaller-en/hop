@@ -198,6 +198,12 @@ pub fn status(paths: &LinuxPaths, pac_url: &str) -> SysproxyStatus {
     }
 }
 
+/// Названия окружений с альтернативным системным прокси.
+#[cfg(target_os = "linux")]
+pub(crate) fn other_proxy_sources() -> Vec<&'static str> {
+    linux_impl::other_proxy_sources()
+}
+
 /// Восстанавливает системный прокси при старте, если остался stale-бэкап после `SIGKILL` и `want_on == false`.
 pub fn recover_stale_backup(paths: &LinuxPaths, want_on: bool, pac_url: &str) {
     if want_on {
@@ -646,6 +652,32 @@ mod linux_impl {
         }
         remove_proxy_env(paths);
         Ok(())
+    }
+
+    pub(super) fn other_proxy_sources() -> Vec<&'static str> {
+        let mut sources = Vec::new();
+        let pac_url = hop_core::pac::PAC_URL;
+        if let GnomeState::Ready {
+            mode,
+            autoconfig_url,
+            ..
+        } = inspect_gnome()
+            && (mode == "manual"
+                || (mode == "auto"
+                    && !autoconfig_url.is_empty()
+                    && !gnome_is_applied(&mode, &autoconfig_url, pac_url)))
+        {
+            sources.push("GNOME");
+        }
+        if is_kde_desktop() || find_kde_tool().is_some() {
+            let cfg = read_kde_config();
+            if matches!(cfg.proxy_type.as_deref(), Some("1" | "2" | "3" | "4"))
+                && !kde_is_applied(&cfg, pac_url)
+            {
+                sources.push("KDE");
+            }
+        }
+        sources
     }
 
     pub fn status_linux(paths: &LinuxPaths, pac_url: &str) -> SysproxyStatus {

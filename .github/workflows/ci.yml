@@ -33,8 +33,8 @@ jobs:
     name: Unix (hop-core & hop-linux tests)
     runs-on: ubuntu-latest
     env:
-      SING_BOX_VERSION: "1.14.4"
-      SING_BOX_TAR_SHA256: "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968"
+      SING_BOX_VERSION: "1.14.9"
+      SING_BOX_TAR_SHA256: "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

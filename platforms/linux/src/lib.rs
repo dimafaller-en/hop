@@ -12,6 +12,8 @@ pub mod sysproxy;
 pub mod tui;
 
 #[cfg(target_os = "linux")]
+mod conflicts;
+#[cfg(target_os = "linux")]
 pub mod daemon;
 #[cfg(target_os = "linux")]
 pub mod supervisor;

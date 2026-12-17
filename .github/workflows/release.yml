@@ -10,9 +10,9 @@ permissions:
   contents: write
 
 env:
-  SING_BOX_VERSION: "1.14.4"
-  SING_BOX_EXE_SHA256: "8F30682EE198855440D2A7FE070D5D3653793B2D01BB8C85EEA88F93BBE7C8B9"
-  SING_BOX_LINUX_TAR_SHA256: "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968"
+  SING_BOX_VERSION: "1.14.9"
+  SING_BOX_EXE_SHA256: "3B05BED4DCBFCAF2CEA3DE786486D8BCC0354582B104A31DB67C3A7C27FF9B2C"
+  SING_BOX_LINUX_TAR_SHA256: "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33"
 
 jobs:
   build:
@@ -37,10 +37,14 @@ jobs:
           $zip = "$env:RUNNER_TEMP\sing-box.zip"
           $ext = "$env:RUNNER_TEMP\sing-box-extract"
           Invoke-WebRequest -Uri $url -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1') {
+            throw 'Unexpected sing-box distribution checksum'
+          }
           Expand-Archive -Path $zip -DestinationPath $ext -Force
           $dir = Get-ChildItem -Path $ext -Directory | Select-Object -First 1
           New-Item -ItemType Directory -Force -Path bin | Out-Null
           Copy-Item (Join-Path $dir.FullName 'sing-box.exe') 'bin\sing-box.exe' -Force
+          Copy-Item (Join-Path $dir.FullName 'libcronet.dll') 'bin\libcronet.dll' -Force
           if (Test-Path (Join-Path $dir.FullName 'LICENSE')) {
             Copy-Item (Join-Path $dir.FullName 'LICENSE') 'bin\LICENSE' -Force
           }

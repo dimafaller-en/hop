@@ -3,6 +3,7 @@
 mod ag;
 mod autorun;
 mod clipboard;
+mod diagnostics;
 mod dialog;
 mod logview;
 mod netif;
@@ -275,6 +276,7 @@ fn main() {
                     let _ = exit_tx.send(s);
                 }
                 PopAction::OpenSettings => dialog::open(core_loop.clone()),
+                PopAction::OpenDiagnostics => diagnostics::open(core_loop.clone()),
                 PopAction::CheckNow => core_loop.check_now(),
                 PopAction::OpenLog => logview::open(core_loop.paths().app_log()),
                 PopAction::OpenConfig => shell_open(&core_loop.paths().config()),
@@ -306,6 +308,7 @@ fn main() {
                 }
                 PopAction::Quit => {
                     popover::close();
+                    diagnostics::close();
                     *tray_ref = None;
                     if let Some(mut sw) = syswatch.take() {
                         sw.stop();

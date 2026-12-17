@@ -108,12 +108,7 @@ pub fn magic_route_reachable(port: u16) -> bool {
 
 fn diagnose_endpoints(port: u16, endpoints: &[(&str, Option<&str>)]) -> Value {
     let proxy_address = format!("http://127.0.0.1:{port}");
-    let proxy = Proxy::builder(ProxyProtocol::Http)
-        .host("127.0.0.1")
-        .port(port)
-        .resolve_target(false)
-        .build();
-    let Some(proxy) = proxy.ok().filter(|_| port != 0) else {
+    let Some(agent) = local_agent(port) else {
         return json!({
             "proxy": proxy_address,
             "generation_checked": false,
@@ -121,16 +116,6 @@ fn diagnose_endpoints(port: u16, endpoints: &[(&str, Option<&str>)]) -> Value {
             "error": "invalid_proxy_port",
         });
     };
-    let agent: Agent = Agent::config_builder()
-        .proxy(Some(proxy))
-        .https_only(true)
-        .timeout_global(Some(REQUEST_TIMEOUT))
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
-
     let checks: Vec<Value> = endpoints
         .iter().copied()
         .map(|(endpoint, content_type)| probe(&agent, endpoint, content_type))
@@ -209,9 +194,156 @@ fn classify_transport(error: &Error) -> &'static str {
     }
 }
 
+
+/// Сведения о подключении без токенов, адресов серверов и тел ответов.
+fn trace_location(body: &str) -> Option<&str> {
+    body.lines().find_map(|line| {
+        let loc = line.strip_prefix("loc=")?;
+        (loc.len() == 2 && loc.bytes().all(|b| b.is_ascii_uppercase())).then_some(loc)
+    })
+}
+
+fn summary(label: &str, result: &Value) -> String {
+    let status = result["status"].as_u64().map(|code| format!("HTTP {code}, ")).unwrap_or_default();
+    let class = match result["class"].as_str().unwrap_or_default() {
+        "http_reachable" => "сервер ответил",
+        "unauthorized" => "сервер доступен, нужна авторизация",
+        "forbidden" => "сервер отказал в доступе",
+        "region_blocked" => "регион не поддерживается",
+        "account_ineligible" => "ограничение аккаунта",
+        "bad_gateway" => "ошибка шлюза",
+        "gateway_timeout" => "шлюз не дождался ответа",
+        "timeout" => "истекло время ожидания",
+        "tls_timeout" => "нет ответа при установке TLS",
+        "dns_error" => "ошибка DNS",
+        "tls_error" => "ошибка TLS",
+        "proxy_error" => "прокси недоступен или отклонил подключение",
+        "http_error" => "ошибка HTTP",
+        _ => "ошибка сети",
+    };
+    format!("  {label} — {status}{class} ({} мс)", result["latency_ms"].as_u64().unwrap_or_default())
+}
+
+fn local_agent(port: u16) -> Option<Agent> {
+    if port == 0 { return None; }
+    let proxy = Proxy::builder(ProxyProtocol::Http)
+        .host("127.0.0.1").port(port).resolve_target(false).build().ok()?;
+    Some(Agent::config_builder()
+        .proxy(Some(proxy)).https_only(true)
+        .timeout_global(Some(REQUEST_TIMEOUT)).timeout_connect(Some(CONNECT_TIMEOUT))
+        .max_redirects(0).http_status_as_error(false).build().into())
+}
+
+// Запрашиваем страну у самого сайта, а не у стороннего сервиса определения IP.
+// В отчёт попадает только двухбуквенный код. Это регион этого конкретного запроса.
+fn observed_country(client: &Agent, endpoint: &str) -> Option<String> {
+    let mut response = client.get(endpoint).call().ok()?;
+    if response.status().as_u16() != 200 { return None; }
+    let mut text = String::new();
+    response.body_mut().as_reader().take(4096).read_to_string(&mut text).ok()?;
+    trace_location(&text).map(str::to_owned)
+}
+
+/// Измерения идут параллельно по явному запросу пользователя. Нет прямой
+/// повторной попытки, авторизации, генерации или передачи файлов конфигурации.
+pub fn services_report(main_port: u16, ag_port: u16) -> String {
+    use std::thread;
+    let main = local_agent(main_port);
+    let ag = local_agent(ag_port);
+    let mut lines = vec!["Доступность сервисов без входа в аккаунт".to_owned()];
+    thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        let mut add = |group: &'static str, label: &'static str, client: Option<Agent>, endpoint: &'static str, content: Option<&'static str>| {
+            jobs.push((group, scope.spawn(move || {
+                let Some(client) = client else { return format!("  {label} — порт Hop недоступен"); };
+                if label == "Страна" {
+                    let country = observed_country(&client, endpoint).unwrap_or_else(|| "не определена".into());
+                    format!("  Страна по данным сайта — {country}")
+                } else {
+                    summary(label, &probe(&client, endpoint, content))
+                }
+            })));
+        };
+        add("OpenAI", "ChatGPT", main.clone(), "https://chatgpt.com/", None);
+        add("OpenAI", "Вход", main.clone(), "https://auth.openai.com/", None);
+        add("OpenAI", "API", main.clone(), "https://api.openai.com/v1/models", None);
+        add("OpenAI", "Страна", main.clone(), "https://chatgpt.com/cdn-cgi/trace", None);
+        add("Anthropic", "Claude", main.clone(), "https://claude.ai/", None);
+        add("Anthropic", "API", main.clone(), "https://api.anthropic.com/v1/messages", None);
+        add("Anthropic", "Страна", main, "https://claude.ai/cdn-cgi/trace", None);
+        for (label, (endpoint, content)) in [
+            "Вход Google", "Авторизация", "AI Code", "Cloud Code", "Daily Cloud Code"
+        ].into_iter().zip(ENDPOINTS) {
+            add("Antigravity", label, ag.clone(), endpoint, content);
+        }
+        let mut heading = "";
+        for (group, task) in jobs {
+            if group != heading {
+                lines.push(String::new());
+                lines.push(group.into());
+                heading = group;
+            }
+            lines.push(task.join().unwrap_or_else(|_| "  Не удалось завершить проверку".into()));
+        }
+    });
+    lines.push("\nОтвет сервера не подтверждает доступность генерации.".into());
+    lines.join("\n")
+}
+
+pub(crate) fn live_routes(secret: &str) -> Option<String> {
+    let agent: Agent = Agent::config_builder().proxy(None).max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(2))).build().into();
+    let mut response = agent.get(format!("http://127.0.0.1:{}/connections", crate::singbox_config::PORT_CLASH))
+        .header("Authorization", format!("Bearer {secret}")).call().ok()?;
+    let data: Value = serde_json::from_reader(response.body_mut().as_reader().take(4 * 1024 * 1024)).ok()?;
+    selected_routes(&data)
+}
+
+fn selected_routes(data: &Value) -> Option<String> {
+    let mut routes = std::collections::BTreeSet::new();
+    for item in data["connections"].as_array()? {
+        let meta = &item["metadata"];
+        let Some(process) = ["process","processPath"].iter()
+            .find_map(|key| meta[*key].as_str().filter(|v| !v.is_empty())) else { continue };
+        let file = process.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+        let app = match file.strip_suffix(".exe").unwrap_or(&file) {
+            "claude" | "claude-code" => "Claude",
+            "codex" | "codex-app" => "Codex",
+            "antigravity" | "agy" | "language_server_windows_x64" => "Antigravity",
+            _ => continue,
+        };
+        let Some(chain) = item["chains"].as_array() else {continue};
+        let has = |tag: &str| chain.iter().any(|v| v.as_str() == Some(tag));
+        let exit = if has("own-udp") { "свой UDP" }
+            else if has("own") { "свой TCP" }
+            else if has("fallback") { "резервный TCP" }
+            else if has("proxy") { "сторонний прокси" }
+            else if has("direct") { "напрямую" }
+            else { "выход не определён" };
+        let smart = if has(crate::singbox_config::MAGIC_SELECTOR) { " через Smart DNS" } else { "" };
+        routes.insert(format!("{app} — {exit}{smart}"));
+    }
+    if routes.is_empty() { return None; }
+    Some(routes.into_iter().collect::<Vec<_>>().join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_report_only_includes_allowlisted_metadata() {
+        assert_eq!(trace_location("ip=192.0.2.1\nloc=US\n"), Some("US"));
+        assert_eq!(trace_location("loc=US-something"), None);
+        let report = selected_routes(&json!({"connections":[
+            {"metadata":{"processPath":"C:\\user-secret\\Codex.EXE","host":"private.example"},"chains":["own","magic-auto","private-tag"]},
+            {"metadata":{"process":"claude.exe"},"chains":["own-udp"]},
+            {"metadata":{"process":"unrelated.exe"},"chains":["direct"]}
+        ]})).unwrap();
+        assert_eq!(report, "Claude — свой UDP\nCodex — свой TCP через Smart DNS");
+        assert!(services_report(0, 0).contains("порт"));
+        assert!(summary("API", &json!({"class":"unauthorized","status":401})).contains("доступен"));
+    }
 
     #[test]
     fn region_block_requires_a_marker() {

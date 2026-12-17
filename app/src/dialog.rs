@@ -253,7 +253,7 @@ pub fn open(core: Arc<Core>) {
     }
 }
 
-unsafe fn child(
+pub(crate) unsafe fn child(
     parent: HWND,
     class: PCWSTR,
     text: &str,
@@ -321,7 +321,7 @@ unsafe fn get_text(h: HWND) -> String {
     }
 }
 
-unsafe fn set_text(h: HWND, s: &str) {
+pub(crate) unsafe fn set_text(h: HWND, s: &str) {
     unsafe {
         let t = wide(s);
         let _ = SetWindowTextW(h, PCWSTR(t.as_ptr()));

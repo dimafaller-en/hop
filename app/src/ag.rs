@@ -18,6 +18,72 @@ use windows::Win32::Networking::WinSock::AF_INET;
 
 use crate::{netif, paths::Paths, supervisor::Job, sysproxy};
 
+mod browser;
+mod network;
+mod windows_report;
+
+/// Снимок конфликтов Windows, проверки сервисов и прежний отчёт Hop.
+/// Вызывается из фонового потока и не меняет сетевые настройки.
+pub fn extended_report(core: &hop_core::Core) -> String {
+    let (main, ag) = core.diagnostic_proxy_ports();
+    let ports = network::Ports::read();
+    let ready = core.snapshot().singbox.ready;
+    let findings = windows_report::inspect(&ports, main, ag, core.system_proxy_enabled(), ready);
+
+    let controller = windows_report::loopback(&ports, hop_core::singbox_config::PORT_CLASH).flatten();
+    let live_port = |port| {
+        let owner = windows_report::loopback(&ports, port).flatten();
+        if ready && controller.is_some() && owner == controller { port } else { 0 }
+    };
+    let routes = core.ai_live_routes().unwrap_or_else(|| {
+        "Сведения об активных подключениях Claude, Codex и Antigravity через Hop недоступны.".to_owned()
+    });
+    let services = hop_core::ag_diag::services_report(live_port(main), live_port(ag));
+    let mut report = String::from("Кратко\n");
+    if !ready {
+        report.push_str("• sing-box сейчас не готов принимать соединения.\n");
+    }
+    if findings.summary.is_empty() && ready {
+        report.push_str("• В проверенных настройках Windows явных конфликтов не найдено.\n");
+    }
+    for finding in findings.summary {
+        report.push_str("• ");
+        report.push_str(finding);
+        report.push('\n');
+    }
+    report.push('\n');
+    report.push_str(&services);
+    report.push_str("\n\nАктивные подключения через Hop\n");
+    report.push_str(&routes);
+    report.push_str("\n\nНастройки и сетевые интерфейсы Windows\n");
+    report.push_str(&findings.details.join("\n"));
+    report.push_str("\n\n");
+    report.push_str(&redact_diagnostics_addresses(&core.diagnostics_report()));
+    report
+}
+
+// В прежнем отчёте сохранялись локальные адреса и URL без учётных данных.
+fn redact_diagnostics_addresses(text: &str) -> String {
+    let mut report = String::with_capacity(text.len());
+    for fragment in text.split_inclusive(char::is_whitespace) {
+        let value = fragment.trim_end_matches(char::is_whitespace);
+        let whitespace = &fragment[value.len()..];
+        let contains_ipv4 = value
+            .split(|c: char| !c.is_ascii_digit() && c != '.')
+            .any(|part| part.trim_matches('.').parse::<Ipv4Addr>().is_ok());
+        let contains_ipv6 = value
+            .split(|c: char| !c.is_ascii_hexdigit() && !matches!(c, ':' | '.'))
+            .any(|part| part.trim_matches('.').parse::<std::net::Ipv6Addr>().is_ok());
+        if value.contains("://") || contains_ipv4 || contains_ipv6 {
+            report.push_str("[адрес скрыт]");
+        } else {
+            report.push_str(value);
+        }
+        report.push_str(whitespace);
+    }
+    report
+}
+
 /// Редкая проверка рабочего порта без входа. Обычные проверки каждого выхода
 /// специально обходят правила Smart DNS и не могут обнаружить его отказ.
 pub fn monitor(core: std::sync::Weak<hop_core::Core>) {

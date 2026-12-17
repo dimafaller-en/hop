@@ -40,38 +40,6 @@ pub struct Conf {
     pub pac_url: String,
 }
 
-/// Точно ли запись ручного прокси (`127.0.0.1:1400` или `http=127.0.0.1:1400`) указывает на наш порт.
-fn entry_is_ours(entry: &str, our_manual: &str) -> bool {
-    let val = entry.split_once('=').map_or(entry, |(_, v)| v).trim();
-    val.eq_ignore_ascii_case(our_manual)
-}
-
-/// Что вернуть при выходе. Чистая функция (без WinINET).
-pub fn restore_target(backup: Option<&Conf>, main_port: u16) -> Conf {
-    let our_manual = format!("127.0.0.1:{main_port}");
-    match backup {
-        None => Conf { flags: PROXY_TYPE_DIRECT, ..Conf::default() },
-        Some(b) => {
-            let mut c = b.clone();
-            if c.flags & PROXY_TYPE_PROXY != 0 {
-                let kept: Vec<&str> = c
-                    .server
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|e| !e.is_empty() && !entry_is_ours(e, &our_manual))
-                    .collect();
-                if kept.is_empty() {
-                    c.flags = (c.flags & !PROXY_TYPE_PROXY) | PROXY_TYPE_DIRECT;
-                    c.server.clear();
-                } else {
-                    c.server = kept.join(";");
-                }
-            }
-            c
-        }
-    }
-}
-
 fn is_ours(c: &Conf) -> bool {
     is_hop_pac_url(&c.pac_url)
 }
@@ -112,7 +80,7 @@ fn list(opts: &mut [INTERNET_PER_CONN_OPTIONW]) -> INTERNET_PER_CONN_OPTION_LIST
     }
 }
 
-fn read() -> Result<Conf> {
+pub(crate) fn read() -> Result<Conf> {
     unsafe {
         let mut opts = options();
         let mut l = list(&mut opts);
@@ -223,7 +191,11 @@ fn set_recovery_guard(backup: &Path, arm: bool) -> Result<()> {
 }
 
 pub fn is_applied() -> bool {
-    read().map(|c| applied(&c)).unwrap_or(false)
+    query_applied().unwrap_or(false)
+}
+
+pub(crate) fn query_applied() -> Result<bool> {
+    read().map(|c| applied(&c))
 }
 
 pub fn apply(paths: &CorePaths) -> Result<()> {
@@ -262,32 +234,29 @@ fn read_backup(path: &Path) -> Option<Conf> {
     }
 }
 
-pub fn restore(paths: &CorePaths, main_port: u16) -> Result<()> {
+pub fn restore(paths: &CorePaths, _main_port: u16) -> Result<()> {
     let bp = backup_path(paths);
-    if is_applied() {
-        let backup = read_backup(&bp);
-        write(&restore_target(backup.as_ref(), main_port))?;
-        if backup.is_some() {
-            let _ = fs::remove_file(&bp);
-        }
-        if let Err(e) = set_recovery_guard(&bp, false) {
-            log(format!("системный прокси: не удалось снять восстановление RunOnce ({e})"));
-        }
+    let current = read()?;
+    if !restore_if_unchanged(&current, &bp)? {
+        return Ok(());
+    }
+    if let Err(e) = set_recovery_guard(&bp, false) {
+        log(format!("системный прокси: не удалось снять восстановление RunOnce ({e})"));
     }
     Ok(())
 }
 
-fn boot_target(current: &Conf, backup: Option<&Conf>, main_port: u16) -> Option<(Conf, bool)> {
+fn restore_plan(current: &Conf, backup: Option<&Conf>) -> Option<(Conf, bool)> {
     if !applied(current) {
         return None;
     }
     if let Some(backup) = backup
-        && !applied(backup)
+        && !is_ours(backup)
         && current.flags == HOP_PROXY_FLAGS
         && current.server.is_empty()
         && current.bypass == backup.bypass
     {
-        return Some((restore_target(Some(backup), main_port), true));
+        return Some((backup.clone(), true));
     }
     // При отсутствии подходящей копии удаляем только собственный PAC.
     let mut target = current.clone();
@@ -297,6 +266,28 @@ fn boot_target(current: &Conf, backup: Option<&Conf>, main_port: u16) -> Option<
     }
     target.pac_url.clear();
     Some((target, false))
+}
+
+fn restore_if_unchanged(current: &Conf, bp: &Path) -> Result<bool> {
+    if !applied(current) {
+        return Ok(false);
+    }
+    let backup = read_backup(bp);
+    let Some((target, used_backup)) = restore_plan(current, backup.as_ref()) else {
+        return Ok(false);
+    };
+    // WinINet не предлагает условную запись. Не перезаписываем замеченные изменения
+    // стороннего приложения между первоначальным чтением и нашим вызовом записи.
+    if read()? != *current {
+        bail!("Параметры системного прокси изменились. Повторите восстановление.");
+    }
+    if used_backup {
+        write(&target)?;
+        let _ = fs::remove_file(bp);
+    } else {
+        write_pac_only(&target)?;
+    }
+    Ok(true)
 }
 
 fn pac_listener_absent() -> Result<bool> {
@@ -326,18 +317,7 @@ pub fn recover_on_boot() -> Result<()> {
     if !applied(&current) || !pac_listener_absent()? {
         return Ok(());
     }
-    let backup = read_backup(&bp);
-    let main_port = Settings::load(&bp.with_file_name("settings.json")).main_port;
-    if let Some((target, used_backup)) = boot_target(&current, backup.as_ref(), main_port)
-        && read()? == current
-    {
-        if used_backup {
-            write(&target)?;
-            let _ = fs::remove_file(&bp);
-        } else {
-            write_pac_only(&target)?;
-        }
-    }
+    restore_if_unchanged(&current, &bp)?;
     Ok(())
 }
 
@@ -346,61 +326,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manual_our_port_becomes_direct() {
-        let b = Conf {
-            flags: PROXY_TYPE_PROXY | PROXY_TYPE_DIRECT,
-            server: "127.0.0.1:1400".into(),
-            bypass: "<local>".into(),
-            pac_url: String::new(),
-        };
-        let r = restore_target(Some(&b), 1400);
-        assert_eq!(r.flags & PROXY_TYPE_PROXY, 0);
-        assert_ne!(r.flags & PROXY_TYPE_DIRECT, 0);
-        assert_eq!(r.bypass, "<local>");
-    }
-
-    #[test]
-    fn port_prefix_not_confused_and_other_protocols_kept() {
-        let b1 = Conf {
-            flags: PROXY_TYPE_PROXY,
-            server: "127.0.0.1:14000".into(),
+    fn restore_ignores_foreign_or_inactive_pac() {
+        let backup = Conf {
+            flags: PROXY_TYPE_AUTO_DETECT,
             ..Conf::default()
         };
-        assert_eq!(restore_target(Some(&b1), 1400), b1);
-
-        let b2 = Conf {
-            flags: PROXY_TYPE_PROXY,
-            server: "http=127.0.0.1:1400;https=10.0.0.1:8080".into(),
-            ..Conf::default()
-        };
-        let r2 = restore_target(Some(&b2), 1400);
-        assert_eq!(r2.flags, PROXY_TYPE_PROXY);
-        assert_eq!(r2.server, "https=10.0.0.1:8080");
-    }
-
-    #[test]
-    fn foreign_manual_kept_and_no_backup_is_direct() {
-        let b = Conf { flags: PROXY_TYPE_PROXY, server: "10.0.0.1:8080".into(), ..Conf::default() };
-        assert_eq!(restore_target(Some(&b), 1400), b);
-        assert_eq!(restore_target(None, 1400).flags, PROXY_TYPE_DIRECT);
-        assert_eq!(restore_target(None, 1400).pac_url, "");
-    }
-
-    #[test]
-    fn boot_ignores_foreign_or_inactive_pac() {
         let mut current = Conf {
             flags: HOP_PROXY_FLAGS,
             pac_url: "http://127.0.0.1:1403/other.pac".into(),
             ..Conf::default()
         };
-        assert_eq!(boot_target(&current, None, 1400), None);
+        assert_eq!(restore_plan(&current, Some(&backup)), None);
         current.pac_url = pac_url(false).into();
         current.flags = PROXY_TYPE_DIRECT;
-        assert_eq!(boot_target(&current, None, 1400), None);
+        assert_eq!(restore_plan(&current, Some(&backup)), None);
     }
 
     #[test]
-    fn boot_restores_previous_proxy_for_both_hop_pac_variants() {
+    fn restores_previous_proxy_verbatim_even_when_it_used_a_hop_port() {
         let backup = Conf {
             flags: PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_PROXY,
             server: "http=127.0.0.1:1400;https=10.0.0.1:8080".into(),
@@ -414,17 +357,12 @@ mod tests {
                 pac_url: pac_url(all_google).into(),
                 ..Conf::default()
             };
-            let (target, used_backup) = boot_target(&current, Some(&backup), 1400).unwrap();
-            assert!(used_backup);
-            assert_eq!(target.flags, backup.flags);
-            assert_eq!(target.server, "https=10.0.0.1:8080");
-            assert_eq!(target.bypass, backup.bypass);
-            assert_eq!(target.pac_url, backup.pac_url);
+            assert_eq!(restore_plan(&current, Some(&backup)), Some((backup.clone(), true)));
         }
     }
 
     #[test]
-    fn boot_removes_only_hop_pac_when_backup_is_missing_or_state_changed() {
+    fn removes_only_hop_pac_when_backup_is_missing_or_state_changed() {
         let current = Conf {
             flags: PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_AUTO_DETECT,
             server: "10.0.0.1:8080".into(),
@@ -433,7 +371,7 @@ mod tests {
         };
         let backup = Conf { flags: PROXY_TYPE_DIRECT, ..Conf::default() };
         for backup in [None, Some(&backup), Some(&current)] {
-            let (target, used_backup) = boot_target(&current, backup, 1400).unwrap();
+            let (target, used_backup) = restore_plan(&current, backup).unwrap();
             assert!(!used_backup);
             assert_eq!(target.flags, PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_DETECT);
             assert_eq!(target.server, current.server);
@@ -445,7 +383,29 @@ mod tests {
             pac_url: pac_url(false).into(),
             ..Conf::default()
         };
-        assert_eq!(boot_target(&current, None, 1400), Some((backup, false)));
+        assert_eq!(restore_plan(&current, None), Some((backup, false)));
+    }
+
+    #[test]
+    fn a_new_bypass_list_makes_the_backup_ineligible() {
+        let current = Conf {
+            flags: HOP_PROXY_FLAGS,
+            pac_url: pac_url(false).into(),
+            bypass: "external.example".into(),
+            ..Conf::default()
+        };
+        let backup = Conf {
+            flags: PROXY_TYPE_PROXY,
+            server: "10.1.2.3:8080".into(),
+            bypass: "<local>".into(),
+            ..Conf::default()
+        };
+        let (target, used_backup) = restore_plan(&current, Some(&backup)).unwrap();
+        assert!(!used_backup);
+        assert_eq!(target.bypass, current.bypass);
+        assert_eq!(target.server, current.server);
+        assert_eq!(target.flags, PROXY_TYPE_DIRECT);
+        assert!(target.pac_url.is_empty());
     }
 
     #[test]
