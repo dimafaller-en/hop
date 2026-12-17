@@ -200,6 +200,10 @@ pub struct SnapshotDto {
     pub checked_at_hm: Option<String>,
     pub config_error: Option<String>,
     pub available_update: Option<UpdateInfoDto>,
+    #[serde(default)]
+    pub subscription_active: bool,
+    #[serde(default)]
+    pub subscription_healthy: Option<bool>,
 }
 
 impl From<&Snapshot> for SnapshotDto {
@@ -220,6 +224,8 @@ impl From<&Snapshot> for SnapshotDto {
             checked_at_hm: s.checked_at.map(|dt| dt.format("%H:%M").to_string()),
             config_error: s.config_error.clone(),
             available_update: s.available_update.as_ref().map(Into::into),
+            subscription_active: s.subscription_active,
+            subscription_healthy: s.subscription_healthy,
         }
     }
 }
@@ -296,6 +302,7 @@ pub enum Request {
     DetectProxies,
     SetSystemProxy(bool),
     GetDiagnostics,
+    Subscription(crate::subscription::Action),
     ExportProfile { include_servers: bool },
     ImportProfile {
         json: String,
@@ -331,6 +338,7 @@ pub enum Response {
     Event(DaemonEvent),
     Proxies(Vec<DetectedProxyDto>),
     Diagnostics(String),
+    Subscription(crate::subscription::Reply),
     ProfileJson(String),
     ProfileImported {
         servers_imported: bool,
@@ -362,6 +370,7 @@ pub mod unix {
     use serde::{Deserialize, Serialize};
 
     use super::{Request, Response, decode_line, encode_line};
+    use crate::subscription::Action;
 
     pub fn write_json_line<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
         let line = encode_line(value)?;
@@ -384,7 +393,11 @@ pub mod unix {
     pub fn send_request(socket_path: &Path, req: &Request) -> Result<Response> {
         let mut stream = UnixStream::connect(socket_path)
             .with_context(|| format!("не удалось подключиться к сокету {}", socket_path.display()))?;
-        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        let timeout = match req {
+            Request::Subscription(Action::Import(_) | Action::Refresh) => 45,
+            _ => 15,
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(timeout)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         write_json_line(&mut stream, req)?;
         let mut reader = BufReader::new(stream);
@@ -430,6 +443,8 @@ mod tests {
                 proxy_check: None,
                 checked_at_hm: Some("23:45".into()),
                 config_error: None,
+                subscription_active: false,
+                subscription_healthy: None,
                 available_update: Some(UpdateInfoDto {
                     version: "1.1.0".into(),
                     tag: "v1.1.0".into(),
@@ -509,6 +524,13 @@ mod tests {
             Request::DetectProxies,
             Request::SetSystemProxy(false),
             Request::GetDiagnostics,
+            Request::Subscription(crate::subscription::Action::Set {
+                target: crate::subscription::Target::All,
+                route: "auto".into(),
+            }),
+            Request::Subscription(crate::subscription::Action::Import(crate::subscription::Source(
+                "https://example.org/secret".into(),
+            ))),
             Request::ExportProfile {
                 include_servers: true,
             },

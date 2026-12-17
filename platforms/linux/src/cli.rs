@@ -10,6 +10,7 @@ use hop_core::state::Level;
 use serde::Serialize;
 
 use crate::ipc::{DaemonState, ExitCheckDto, ExitKindDto, ProbeResultDto, UpdateInfoDto, VerdictDto};
+use crate::subscription::{Action as SubscriptionAction, Service as SubscriptionService, Target, valid_route};
 use crate::sysproxy::SysproxyStatus;
 use crate::tui::snapshot_level;
 
@@ -61,6 +62,12 @@ pub enum SmartDnsAction {
     Disable,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubscriptionCommand {
+    Run(SubscriptionAction),
+    Import(Option<PathBuf>),
+}
+
 /// Разобранная команда CLI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -68,6 +75,7 @@ pub enum Command {
     Daemon,
     Setup(SetupArgs),
     SmartDns(SmartDnsAction),
+    Subscription(SubscriptionCommand),
     Status { json: bool },
     Start,
     Stop,
@@ -113,6 +121,7 @@ where
         }
         "setup" => parse_setup(it),
         "smart-dns" => parse_smart_dns(it),
+        "subscription" => parse_subscription(it),
         "status" => parse_status(it),
         "start" => {
             ensure_no_extra(it, "start")?;
@@ -412,6 +421,50 @@ fn parse_smart_dns(mut it: impl Iterator<Item = String>) -> Result<Command> {
     Ok(Command::SmartDns(action))
 }
 
+fn parse_subscription(mut it: impl Iterator<Item = String>) -> Result<Command> {
+    let action = match it.next().as_deref() {
+        None | Some("status") => SubscriptionAction::Status,
+        Some("refresh") => SubscriptionAction::Refresh,
+        Some("check") => SubscriptionAction::Check,
+        Some("clear") => SubscriptionAction::Clear,
+        Some("import") => {
+            let file = match it.next() {
+                None => None,
+                Some(arg) if matches!(arg.as_str(), "-h" | "--help") => return Ok(Command::Help),
+                Some(arg) if arg == "-" => None,
+                Some(arg) if arg.contains("://") || arg.starts_with('-') || arg.trim().is_empty() => {
+                    bail!("Передайте источник подписки из файла или через stdin");
+                }
+                Some(arg) => Some(PathBuf::from(arg)),
+            };
+            if it.next().is_some() {
+                bail!("hop subscription import принимает только один путь");
+            }
+            return Ok(Command::Subscription(SubscriptionCommand::Import(file)));
+        }
+        Some("set") => {
+            let target = match it.next().as_deref() {
+                Some("all") => Target::All,
+                Some("claude") => Target::Service(SubscriptionService::Claude),
+                Some("codex") => Target::Service(SubscriptionService::Codex),
+                Some("antigravity") => Target::Service(SubscriptionService::Antigravity),
+                Some("-h" | "--help") => return Ok(Command::Help),
+                _ => bail!("Выберите сервис: claude, codex, antigravity или all"),
+            };
+            let route = it.next().filter(|route| valid_route(route))
+                .context("Укажите off, auto или номер сервера")?;
+            SubscriptionAction::Set { target, route }
+        }
+        Some("-h" | "--help") => return Ok(Command::Help),
+        _ => bail!("Неизвестная команда подписки. См. hop subscription --help"),
+    };
+    match it.next().as_deref() {
+        None => Ok(Command::Subscription(SubscriptionCommand::Run(action))),
+        Some("-h" | "--help") => Ok(Command::Help),
+        _ => bail!("Лишний аргумент команды подписки"),
+    }
+}
+
 fn parse_import(it: impl Iterator<Item = String>) -> Result<Command> {
     let mut path = None;
     let mut allow_custom_dns = false;
@@ -443,6 +496,12 @@ pub fn help_text() -> String {
            hop smart-dns             Показать настройки Smart DNS\n  \
            hop smart-dns on [--doh URL] [--google] [--openai] [--claude]\n  \
            hop smart-dns off         Выключить Smart DNS\n  \
+           hop subscription          Показать маршруты и серверы подписки\n  \
+           hop subscription import [файл|-]  Импортировать ссылки или HTTPS-адрес из файла или stdin\n  \
+           hop subscription set <all|claude|codex|antigravity> <off|auto|номер>\n  \
+           hop subscription refresh  Загрузить список заново по сохранённому адресу\n  \
+           hop subscription check    Запросить проверку серверов\n  \
+           hop subscription clear    Удалить подписку\n  \
            hop status [--json]       Показать состояние, адреса прокси, сервисы и sysproxy\n  \
            hop start|stop|restart    Управление фоновой службой\n  \
            hop enable|disable        Включить/выключить автозапуск systemd --user\n  \
@@ -462,6 +521,9 @@ pub fn help_text() -> String {
            hop -h, --help            Показать эту справку\n\n\
          Флаги диагностики можно сочетать, --copy копирует результат.\n\
          Проверка сервисов занимает до 15 секунд.\n\
+\n\
+         Маршруты подписки: off — обычный маршрут Hop, auto — автовыбор.\n\
+         Номер задаёт конкретный сервер. Чтобы включить подписку без других серверов, выберите маршрут для всех сервисов.\n\
 \n\
          Smart DNS использует MagicDNS или HTTPS-адрес из --doh.\n\
          Выберите сервисы. --google включает и вход в аккаунт Google для YouTube.\n\
@@ -551,6 +613,10 @@ pub struct StatusReport {
     pub checked_at: Option<String>,
     pub error: Option<String>,
     pub available_update: Option<UpdateInfoDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_healthy: Option<bool>,
 }
 
 pub fn sysproxy_wire_str(status: &SysproxyStatus) -> (&'static str, Option<String>) {
@@ -629,6 +695,8 @@ pub fn build_status_report(
             checked_at: snap.checked_at_hm.clone(),
             error,
             available_update: snap.available_update.clone(),
+            subscription_active: Some(snap.subscription_active),
+            subscription_healthy: snap.subscription_healthy,
         }
     } else {
         let has_any = !fallback_servers.is_empty();
@@ -662,6 +730,8 @@ pub fn build_status_report(
                 Some("серверы не настроены".to_string())
             },
             available_update: None,
+            subscription_active: None,
+            subscription_healthy: None,
         }
     }
 }
@@ -703,6 +773,7 @@ pub fn format_status_human(r: &StatusReport) -> String {
         (Some(ExitKindDto::Fallback), None) => "Резервный TCP".to_string(),
         (Some(ExitKindDto::Proxy), Some(n)) => format!("Прокси · {n}"),
         (Some(k), None) => format!("{k:?}"),
+        (None, _) if r.subscription_active == Some(true) => "подписка для выбранных сервисов".to_string(),
         (None, _) => "не выбран".to_string(),
     };
     out.push_str(&format!("Активный выход: {exit_str} (режим: {:?})\n", r.setting));
@@ -832,7 +903,7 @@ pub fn run() -> Result<()> {
 mod linux_exec {
     use std::env;
     use std::fs;
-    use std::io::{self, BufRead, Write};
+    use std::io::{self, BufRead, IsTerminal, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
@@ -859,7 +930,7 @@ mod linux_exec {
     use hop_core::trojan::TcpLink;
 
     use super::{
-        Command, CopyTarget, EnvShell, SetupArgs, SmartDnsAction, build_status_report,
+        Command, CopyTarget, EnvShell, SetupArgs, SmartDnsAction, SubscriptionCommand, build_status_report,
         format_status_human, help_text, hyprland_windowrule_hint, render_desktop_entry, render_env,
         resolve_data_home,
     };
@@ -884,6 +955,7 @@ mod linux_exec {
             Command::Tui { standalone } => crate::tui::run(standalone),
             Command::Setup(args) => cmd_setup(args),
             Command::SmartDns(action) => cmd_smart_dns(action),
+            Command::Subscription(action) => cmd_subscription(action),
             Command::Status { json } => cmd_status(json),
             Command::Start => cmd_service_action("start"),
             Command::Stop => cmd_service_action("stop"),
@@ -1095,7 +1167,7 @@ mod linux_exec {
             fs::create_dir_all(&core_paths.data_dir)?;
             fs::create_dir_all(&core_paths.logs_dir)?;
 
-            if new_servers.is_empty() {
+            if new_servers.is_empty() && !hop_core::subscription::active(&core_paths)? {
                 new_servers.save(&core_paths.servers())?;
                 settings.save(&core_paths.settings())?;
                 let _ = fs::remove_file(core_paths.sing_box_config());
@@ -1279,7 +1351,7 @@ mod linux_exec {
         let core_paths = paths.to_core(PathBuf::from("sing-box"));
         let settings = Settings::load(&core_paths.settings());
         let servers = Servers::load(&core_paths.servers());
-        let secrets = RedactSecrets::from_runtime(&servers, "").with_smart_dns(&settings.smart_dns);
+        let secrets = RedactSecrets::from_runtime(&servers, "").with_smart_dns(&settings.smart_dns).with_subscription(&core_paths);
         let ports = check_ports(settings.main_port, settings.antigravity_port, 1412);
         let stderr_errs = collect_singbox_stderr_errors(&core_paths.sing_box_stderr_log());
         let log_errs = collect_singbox_log_errors(&core_paths.sing_box_log());
@@ -1539,6 +1611,45 @@ mod linux_exec {
         }
     }
 
+    fn cmd_subscription(command: SubscriptionCommand) -> Result<()> {
+        use crate::subscription::{Action, Service, read_source, report_with_servers, request};
+
+        let paths = LinuxPaths::resolve()?;
+        let action = match command {
+            SubscriptionCommand::Run(action) => action,
+            SubscriptionCommand::Import(Some(path)) => {
+                let path = expand_user_path(&path.to_string_lossy());
+                let file = fs::File::open(path).context("Не удалось открыть файл подписки")?;
+                Action::Import(read_source(file)?)
+            }
+            SubscriptionCommand::Import(None) => {
+                let stdin = io::stdin();
+                if stdin.is_terminal() {
+                    bail!("Передайте источник подписки из файла или перенаправьте его в stdin");
+                }
+                Action::Import(read_source(stdin.lock())?)
+            }
+        };
+        let checking = matches!(action, Action::Check);
+        let reply = request(&paths, action)?;
+        if let Some(count) = reply.imported {
+            println!("Серверов в подписке: {count}");
+        }
+        if checking {
+            println!("Проверка запрошена. Результаты доступны в hop subscription status.");
+            return Ok(());
+        }
+        for service in Service::ALL {
+            println!("{} — {}", service.label(), service.choice(&reply.status.choices));
+        }
+        let report = report_with_servers(&reply.status);
+        if !report.trim().is_empty() {
+            println!("\n{}", report.trim_end());
+        }
+        println!("Обновление по сохранённому адресу — {}", if reply.status.can_refresh { "доступно" } else { "недоступно" });
+        Ok(())
+    }
+
     fn cmd_smart_dns(action: SmartDnsAction) -> Result<()> {
         let paths = LinuxPaths::resolve()?;
         let sock = paths.socket_path();
@@ -1712,7 +1823,7 @@ mod linux_exec {
                 p.port
             );
         }
-        let has_any_server = !servers.is_empty();
+        let has_any_server = !servers.is_empty() || hop_core::subscription::active(&core_paths)?;
 
         st.dns_server = profile.settings.dns_server;
         st.dns_bootstrap = profile.settings.dns_bootstrap;
@@ -1835,6 +1946,32 @@ mod tests {
     use super::*;
     use crate::ipc::{ProcStatusDto, SnapshotDto, UserConfigDto};
     use hop_core::settings::{CheckTargets, DomainPresets};
+
+    #[test]
+    fn subscription_commands_require_a_file_or_stdin_and_support_all_services() {
+        assert_eq!(
+            parse_args(["subscription", "import", "-"]).unwrap(),
+            Command::Subscription(SubscriptionCommand::Import(None)),
+        );
+        assert_eq!(
+            parse_args(["subscription", "import", "/tmp/list.txt"]).unwrap(),
+            Command::Subscription(SubscriptionCommand::Import(Some(PathBuf::from("/tmp/list.txt")))),
+        );
+        for route in ["auto", "off"] {
+            assert_eq!(
+                parse_args(["subscription", "set", "all", route]).unwrap(),
+                Command::Subscription(SubscriptionCommand::Run(SubscriptionAction::Set {
+                    target: Target::All,
+                    route: route.into(),
+                })),
+            );
+        }
+        let source = "https://example.org/private-token";
+        for args in [vec!["subscription", "import", source], vec!["subscription", "set", "codex", source]] {
+            let error = parse_args(args).unwrap_err().to_string();
+            assert!(!error.contains("private-token"));
+        }
+    }
 
     #[test]
     fn parses_smart_dns_provider_and_services() {
@@ -2119,6 +2256,8 @@ mod tests {
                 checked_at_hm: Some("10:20".into()),
                 config_error: None,
                 available_update: None,
+                subscription_active: false,
+                subscription_healthy: None,
             },
             config: UserConfigDto {
                 own_link: String::new(),

@@ -8,6 +8,7 @@ pub mod netif;
 pub mod paths;
 pub mod platform;
 pub mod service;
+pub mod subscription;
 pub mod sysproxy;
 pub mod tui;
 

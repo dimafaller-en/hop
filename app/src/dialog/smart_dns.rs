@@ -1,11 +1,10 @@
 use hop_core::settings::SmartDns;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use super::{child, get_text, is_checked, set_text, BM_SETCHECK_MSG};
+use super::{BM_SETCHECK_MSG, dialog_child, get_text, is_checked, native_dialog, set_text};
 
 const ENABLED: i32 = 101;
 const MAGICDNS: i32 = 102;
@@ -27,38 +26,18 @@ pub(super) fn button_label(dns: &SmartDns) -> &'static str {
     }
 }
 
-// Пустой шаблон диалога с DWORD-выравниванием. Три нуля после заголовка
-// обозначают отсутствие меню, собственного класса окна и начального заголовка.
-#[repr(C, align(4))]
-struct DialogTemplate {
-    header: DLGTEMPLATE,
-    menu_class_title: [u16; 3],
-}
-
 pub(super) unsafe fn edit(
     owner: HWND,
     mut dns: SmartDns,
 ) -> windows::core::Result<Option<SmartDns>> {
     unsafe {
-        let template = DialogTemplate {
-            header: DLGTEMPLATE {
-                style: (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_CENTER) as u32,
-                cx: 292,
-                cy: 188,
-                ..Default::default()
-            },
-            menu_class_title: [0; 3],
-        };
-        let instance = GetModuleHandleW(None)?;
-        let result = DialogBoxIndirectParamW(
-            Some(instance.into()),
-            &template.header,
+        let result = native_dialog(
             Some(owner),
+            (292, 188),
             Some(dialog_proc),
             LPARAM(std::ptr::from_mut(&mut dns) as isize),
-        );
+        )?;
         match result {
-            -1 => Err(windows::core::Error::from_thread()),
             result if result == IDOK.0 as isize => Ok(Some(dns)),
             _ => Ok(None),
         }
@@ -68,34 +47,19 @@ pub(super) unsafe fn edit(
 unsafe fn build_form(hwnd: HWND, dns: &SmartDns) {
     unsafe {
         set_text(hwnd, "Smart DNS");
-        let control = |class: PCWSTR, text: &str, style, ex, (x, y, width, height), id| {
-            let mut rect = RECT {
-                left: x,
-                top: y,
-                right: x + width,
-                bottom: y + height,
-            };
-            let _ = MapDialogRect(hwnd, &mut rect);
-            child(
-                hwnd,
-                class,
-                text,
-                style,
-                ex,
-                (
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                ),
-                id,
-            )
+        let control = |class: PCWSTR, text: &str, style, ex, rect, id| {
+            dialog_child(hwnd, class, text, style, ex, rect, id)
         };
         let check_style = WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32;
         let radio_style = BS_AUTORADIOBUTTON as u32;
         let custom_selected = dns.custom_url.is_some();
         let enabled = control(
-            w!("BUTTON"), "Включить Smart DNS", check_style, 0, (8, 7, 276, 12), ENABLED,
+            w!("BUTTON"),
+            "Включить Smart DNS",
+            check_style,
+            0,
+            (8, 7, 276, 12),
+            ENABLED,
         );
         control(w!("STATIC"), "DNS-сервер", 0, 0, (8, 27, 276, 10), -1);
         let magic = control(
@@ -115,7 +79,12 @@ unsafe fn build_form(hwnd: HWND, dns: &SmartDns) {
             CUSTOM,
         );
         let url_label = control(
-            w!("STATIC"), "Адрес DNS через HTTPS", WS_GROUP.0, 0, (8, 55, 276, 10), URL_LABEL,
+            w!("STATIC"),
+            "Адрес DNS через HTTPS",
+            WS_GROUP.0,
+            0,
+            (8, 55, 276, 10),
+            URL_LABEL,
         );
         let url = control(
             w!("EDIT"),
@@ -125,15 +94,37 @@ unsafe fn build_form(hwnd: HWND, dns: &SmartDns) {
             (8, 66, 276, 14),
             URL,
         );
-        control(w!("STATIC"), "Сервисы Smart DNS", 0, 0, (8, 90, 276, 10), -1);
+        control(
+            w!("STATIC"),
+            "Сервисы Smart DNS",
+            0,
+            0,
+            (8, 90, 276, 10),
+            -1,
+        );
         let google = control(
-            w!("BUTTON"), "Google", check_style, 0, (8, 102, 70, 12), GOOGLE,
+            w!("BUTTON"),
+            "Google",
+            check_style,
+            0,
+            (8, 102, 70, 12),
+            GOOGLE,
         );
         let openai = control(
-            w!("BUTTON"), "OpenAI / ChatGPT", check_style, 0, (87, 102, 112, 12), OPENAI,
+            w!("BUTTON"),
+            "OpenAI / ChatGPT",
+            check_style,
+            0,
+            (87, 102, 112, 12),
+            OPENAI,
         );
         let claude = control(
-            w!("BUTTON"), "Claude", check_style, 0, (207, 102, 77, 12), CLAUDE,
+            w!("BUTTON"),
+            "Claude",
+            check_style,
+            0,
+            (207, 102, 77, 12),
+            CLAUDE,
         );
         control(
             w!("STATIC"),
@@ -145,10 +136,20 @@ unsafe fn build_form(hwnd: HWND, dns: &SmartDns) {
         );
         control(w!("STATIC"), "", 0, 0, (8, 138, 276, 27), ERROR);
         control(
-            w!("BUTTON"), "ОК", WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32, 0, (176, 166, 50, 15), IDOK.0,
+            w!("BUTTON"),
+            "ОК",
+            WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+            0,
+            (176, 166, 50, 15),
+            IDOK.0,
         );
         control(
-            w!("BUTTON"), "Отмена", WS_TABSTOP.0 | BS_PUSHBUTTON as u32, 0, (234, 166, 50, 15), IDCANCEL.0,
+            w!("BUTTON"),
+            "Отмена",
+            WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            0,
+            (234, 166, 50, 15),
+            IDCANCEL.0,
         );
         for (hwnd, checked) in [
             (enabled, dns.enabled),
@@ -158,7 +159,12 @@ unsafe fn build_form(hwnd: HWND, dns: &SmartDns) {
             (openai, dns.openai),
             (claude, dns.claude),
         ] {
-            SendMessageW(hwnd, BM_SETCHECK_MSG, Some(WPARAM(usize::from(checked))), None);
+            SendMessageW(
+                hwnd,
+                BM_SETCHECK_MSG,
+                Some(WPARAM(usize::from(checked))),
+                None,
+            );
         }
         let _ = EnableWindow(url, custom_selected);
         let _ = EnableWindow(url_label, custom_selected);
@@ -212,11 +218,12 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                             }
                             Err(error) => {
                                 set_text(item(hwnd, ERROR), &error.to_string());
-                                let target = if cfg.enabled && !(cfg.google || cfg.openai || cfg.claude) {
-                                    item(hwnd, GOOGLE)
-                                } else {
-                                    url
-                                };
+                                let target =
+                                    if cfg.enabled && !(cfg.google || cfg.openai || cfg.claude) {
+                                        item(hwnd, GOOGLE)
+                                    } else {
+                                        url
+                                    };
                                 let _ = SetFocus(Some(target));
                             }
                         }

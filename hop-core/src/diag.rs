@@ -39,6 +39,13 @@ pub struct RedactSecrets {
 }
 
 impl RedactSecrets {
+    pub fn with_subscription(mut self, paths: &crate::CorePaths) -> Self {
+        let (exact, hosts) = crate::subscription::redactions(paths);
+        self.exact.extend(exact);
+        self.hosts.extend(hosts);
+        self
+    }
+
     pub fn with_smart_dns(mut self, dns: &crate::settings::SmartDns) -> Self {
         if let Some(raw) = &dns.custom_url {
             self.exact.insert(0, raw.clone());
@@ -1065,7 +1072,7 @@ pub fn build_report(shared: &Shared) -> String {
     let snap = shared.state.snapshot();
     let settings = shared.settings.lock().unwrap().clone();
     let servers = shared.servers.lock().unwrap().clone();
-    let secrets = RedactSecrets::from_runtime(&servers, &shared.secret).with_smart_dns(&settings.smart_dns);
+    let secrets = RedactSecrets::from_runtime(&servers, &shared.secret).with_smart_dns(&settings.smart_dns).with_subscription(&shared.paths);
 
     let mut ports = check_ports(
         settings.main_port,

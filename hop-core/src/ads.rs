@@ -179,7 +179,7 @@ fn run(shared: &Shared, rx: Receiver<Msg>, stop: &AtomicBool) {
         if dns_in_up && enabled && !in_config(&shared.paths) {
             let _serial = shared.server_lock.lock().unwrap();
             let still_enabled = shared.settings.lock().unwrap().ads_block;
-            let has_servers = !shared.servers.lock().unwrap().is_empty();
+            let has_servers = shared.state.snapshot().has_any();
             if still_enabled
                 && !stop.load(Ordering::SeqCst)
                 && has_servers

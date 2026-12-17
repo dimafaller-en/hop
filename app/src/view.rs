@@ -70,13 +70,20 @@ pub fn current_check(snap: &Snapshot) -> Option<ExitCheck> {
     snap.current.and_then(|c| snap.check_of(c))
 }
 
+pub(crate) fn has_regular_exit(snap: &Snapshot) -> bool {
+    snap.has_own() || snap.has_own_udp() || snap.has_proxy()
+}
+
 /// Строка ошибки (или подсказки, если сервер не добавлен).
 pub fn sub_line(snap: &Snapshot) -> Option<String> {
     if let Some(e) = snap.error() {
         return Some(cut(e, 96));
     }
+    if snap.subscription_active {
+        return has_regular_exit(snap).then(|| "Часть сервисов через подписку".to_string());
+    }
     if !snap.has_any() {
-        return Some("Откройте «Настройки…» и вставьте ссылку".to_string());
+        return Some("Откройте «Настройки…» или «Подписка…»".to_string());
     }
     None
 }
@@ -85,6 +92,12 @@ pub fn sub_line(snap: &Snapshot) -> Option<String> {
 pub fn tooltip(snap: &Snapshot) -> String {
     let t = if let Some(e) = snap.error() {
         format!("Hop · {e}")
+    } else if snap.subscription_active {
+        if has_regular_exit(snap) {
+            "Hop · часть сервисов через подписку".to_string()
+        } else {
+            "Hop · выбор по подписке".to_string()
+        }
     } else if !snap.has_any() {
         "Hop · сервер не добавлен".to_string()
     } else {
@@ -146,6 +159,19 @@ mod tests {
         assert_eq!(s.level(), Level::Gray);
         assert!(sub_line(&s).unwrap().contains("Настройки"));
         assert!(tooltip(&s).contains("сервер не добавлен"));
+    }
+
+    #[test]
+    fn subscription_counts_as_available_without_a_regular_exit() {
+        let mut snap = Snapshot::new(ExitSetting::Auto, CheckTargets::default(), None, None);
+        snap.subscription_active = true;
+        assert!(!has_regular_exit(&snap));
+        assert!(sub_line(&snap).is_none());
+        assert_eq!(tooltip(&snap), "Hop · выбор по подписке");
+
+        let snap = snap.with_proxy_name(Some("Прокси".into()));
+        assert!(has_regular_exit(&snap));
+        assert_eq!(sub_line(&snap).as_deref(), Some("Часть сервисов через подписку"));
     }
 
     #[test]

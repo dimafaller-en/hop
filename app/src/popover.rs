@@ -31,6 +31,7 @@ pub enum PopAction {
     CheckNow,
     OpenSettings,
     OpenDiagnostics,
+    OpenSubscription,
     OpenLog,
     OpenConfig,
     CopyMainProxy,
@@ -178,7 +179,7 @@ fn compute_height(snap: &Snapshot, dpi: i32) -> i32 {
     }
     h += svc_rows.max(1) * 24;
     h += 8 + 1 + 8; // divider
-    h += 28; // exit selector row
+    h += 28 + 30; // обычные выходы и подписка
     h += 8 + 1 + 6; // divider
     h += 3 * 30; // sysproxy + ads + autorun
     h += 6 + 1 + 6; // divider
@@ -462,7 +463,10 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
         // 1. Шапка: цветная точка + активный выход + время
         let header_h = s(22);
         draw_dot(hdc, pad_x + s(5), y + header_h / 2, s(4), dot_color_level(snap.level(), &pal));
-        let title = if !snap.has_any() {
+        let regular_exit = view::has_regular_exit(&snap);
+        let title = if !regular_exit && snap.subscription_active {
+            "Выбор по подписке".to_string()
+        } else if !snap.has_any() {
             "Сервер не добавлен".to_string()
         } else {
             let down = snap.error().is_some() || view::current_check(&snap).is_some_and(|ch| !ch.good());
@@ -532,7 +536,7 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
                 pal.text,
                 DT_LEFT,
             );
-            let st_txt = if !snap.has_any() { "—".to_string() } else { view::probe_status(res) };
+            let st_txt = if !regular_exit { "—".to_string() } else { view::probe_status(res) };
             let st_col = match res {
                 Some(r) if !r.ok() => pal.red,
                 _ => pal.muted,
@@ -557,7 +561,7 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
         let exit_h = s(28);
         let col_w = (cw - pad_x * 2) / 4;
         let exits = [
-            ("Авто", ExitSetting::Auto, true),
+            ("Авто", ExitSetting::Auto, regular_exit),
             ("UDP", ExitSetting::OwnUdp, snap.has_own_udp()),
             ("TCP", ExitSetting::Own, snap.has_own()),
             ("Прокси", ExitSetting::Proxy, snap.has_proxy()),
@@ -581,6 +585,22 @@ unsafe fn paint(hwnd: HWND, c: &mut Ctx) {
             draw_text_rect(hdc, &txt, r, col, DT_CENTER);
         }
         y += exit_h;
+
+        let subscription = RECT { left: s(6), top: y, right: cw - s(6), bottom: y + s(30) };
+        let index = c.hits.len();
+        c.hits.push(Hit { rect: subscription, action: PopAction::OpenSubscription, enabled: true });
+        if prev_hover == Some(index) {
+            fill_rect(hdc, subscription, pal.hover);
+        }
+        SelectObject(hdc, f_reg.into());
+        draw_text_rect(
+            hdc,
+            "Подписка…",
+            RECT { left: pad_x, right: cw - pad_x, ..subscription },
+            pal.text,
+            DT_LEFT,
+        );
+        y += s(30);
 
         // Разделитель
         y += s(8);
@@ -980,6 +1000,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         action,
                         PopAction::OpenSettings
                             | PopAction::OpenDiagnostics
+                            | PopAction::OpenSubscription
                             | PopAction::OpenLog
                             | PopAction::OpenConfig
                             | PopAction::OpenUpdate

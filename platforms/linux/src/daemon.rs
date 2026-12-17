@@ -147,6 +147,7 @@ struct DaemonCtx {
     service_enabled: bool,
     subscribers: Mutex<Vec<UnixStream>>,
     config_requests: Mutex<()>,
+    subscription_requests: Mutex<()>,
     shutdown: AtomicBool,
     signal_pipe: SignalPipe,
 }
@@ -222,13 +223,21 @@ pub fn run() -> Result<()> {
         service_enabled,
         subscribers: Mutex::new(Vec::new()),
         config_requests: Mutex::new(()),
+        subscription_requests: Mutex::new(()),
         shutdown: AtomicBool::new(false),
         signal_pipe,
     });
 
     let ctx_events = ctx.clone();
     let events_thread = thread::spawn(move || {
-        while let Ok(ev) = rx.recv() {
+        // The thread owns a reference to Core, which retains the event sender.
+        // Waiting for channel disconnection here would deadlock daemon shutdown.
+        while !ctx_events.shutdown.load(Ordering::Acquire) {
+            let ev = match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(event) => event,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let resp = match ev {
                 Event::Changed(snap) => {
                     Response::Event(DaemonEvent::State(ctx_events.build_state(&snap)))
@@ -244,6 +253,7 @@ pub fn run() -> Result<()> {
     });
 
     accept_loop(&listener, &ctx);
+    ctx.shutdown.store(true, Ordering::Release);
 
     log("daemon: остановка");
     syswatch.stop();
@@ -326,8 +336,8 @@ fn handle_client(mut stream: UnixStream, ctx: &DaemonCtx) {
     let req: Request = match read_json_line(&mut reader) {
         Ok(Some(r)) => r,
         Ok(None) => return,
-        Err(e) => {
-            let _ = write_json_line(&mut stream, &Response::Error(format!("некорректный запрос: {e}")));
+        Err(_) => {
+            let _ = write_json_line(&mut stream, &Response::Error("Некорректный запрос IPC".into()));
             return;
         }
     };
@@ -399,6 +409,10 @@ fn dispatch_request(req: Request, ctx: &DaemonCtx) -> Response {
             Err(e) => Response::Error(e.to_string()),
         },
         Request::GetDiagnostics => Response::Diagnostics(ctx.core.diagnostics_report()),
+        Request::Subscription(action) => match subscription_request(action, ctx) {
+            Ok(reply) => Response::Subscription(reply),
+            Err(error) => Response::Error(error.to_string()),
+        },
         Request::ExportProfile { include_servers } => {
             let profile = ctx.core.export_profile(include_servers);
             match profile.to_json_pretty() {
@@ -447,6 +461,46 @@ fn dispatch_request(req: Request, ctx: &DaemonCtx) -> Response {
             Response::Ok
         }
     }
+}
+
+fn subscription_request(
+    action: crate::subscription::Action,
+    ctx: &DaemonCtx,
+) -> Result<crate::subscription::Reply> {
+    use crate::subscription::{Action, MAX_SOURCE_BYTES, Reply, Service, Target, valid_route};
+
+    let _guard = (!matches!(action, Action::Status))
+        .then(|| ctx.subscription_requests.lock().unwrap());
+    let core = &ctx.core;
+    let mut imported = None;
+    match action {
+        Action::Status => {}
+        Action::Import(source) => {
+            if source.0.len() > MAX_SOURCE_BYTES {
+                anyhow::bail!("Источник подписки слишком большой (максимум 2 МБ)");
+            }
+            imported = Some(core.import_subscription(&source.0)?);
+        }
+        Action::Set { target, route } => {
+            if !valid_route(&route) {
+                anyhow::bail!("Выберите off, auto или номер сервера");
+            }
+            let mut choices = core.subscription_status().choices;
+            match target {
+                Target::All => {
+                    for service in Service::ALL {
+                        service.set(&mut choices, route.clone());
+                    }
+                }
+                Target::Service(service) => service.set(&mut choices, route),
+            }
+            core.set_subscription(choices)?;
+        }
+        Action::Refresh => imported = Some(core.refresh_subscription()?),
+        Action::Check => core.check_subscription(),
+        Action::Clear => core.clear_subscription()?,
+    }
+    Ok(Reply { status: core.subscription_status(), imported })
 }
 
 fn sync_proxy_env(ctx: &DaemonCtx) {

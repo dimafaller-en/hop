@@ -16,6 +16,7 @@ pub mod settings;
 pub mod singbox_config;
 pub mod sni;
 pub mod state;
+pub mod subscription;
 pub mod trojan;
 pub mod updater;
 pub mod vless;

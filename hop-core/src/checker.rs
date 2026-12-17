@@ -269,7 +269,7 @@ fn refresh_network(shared: &Shared, network: (Option<String>, Option<String>)) -
     let own = crate::core::parse_stored(&servers);
     let udp = crate::core::parse_stored_udp(&servers);
     let proxy = crate::core::parse_stored_proxy(&servers);
-    if own.is_none() && udp.is_none() && proxy.is_none() {
+    if own.is_none() && udp.is_none() && proxy.is_none() && !shared.state.snapshot().subscription_active {
         return false;
     }
     let (iface, net_sig) = network;

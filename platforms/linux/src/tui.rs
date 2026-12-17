@@ -25,6 +25,8 @@ use crate::ipc::{
 use crate::paths::default_hop_profile_path;
 use crate::sysproxy::SysproxyStatus;
 
+mod subscription;
+
 const COPY_FEEDBACK_TTL: Duration = Duration::from_millis(2500);
 const BANNER_TTL: Duration = Duration::from_secs(4);
 const LOG_MAX_LINES: usize = 500;
@@ -35,6 +37,7 @@ pub enum Screen {
     Main,
     Settings,
     Logs,
+    Subscription,
 }
 
 /// Куда было выполнено копирование (для отображения бейджа 2.5 с).
@@ -113,6 +116,8 @@ pub enum UiCommand {
     },
     CopyProxy { slot: CopySlot, text: String },
     CopyDiagnostics,
+    Subscription(crate::subscription::Action),
+    ImportSubscription(String),
     RefreshLogs,
     StopServiceAndQuit,
     Quit,
@@ -599,6 +604,7 @@ enum ClickAction {
     CheckNow,
     OpenSettings,
     OpenLogs,
+    OpenSubscription,
     CopyDiagnostics,
     Quit,
     StopService,
@@ -632,6 +638,7 @@ pub struct App {
     pub copy_feedback: Option<CopyFeedback>,
     pub settings_form: Option<SettingsForm>,
     pub logs: LogsState,
+    subscription: subscription::SubscriptionUi,
     pub should_quit: bool,
     pub stop_service: bool,
     banner: Option<Banner>,
@@ -660,6 +667,7 @@ impl App {
                 viewport_height: 12,
                 ..LogsState::default()
             },
+            subscription: subscription::SubscriptionUi::default(),
             should_quit: false,
             stop_service: false,
             banner: None,
@@ -854,6 +862,18 @@ impl App {
         UiCommand::RefreshLogs
     }
 
+    fn open_subscription(&mut self, now: Instant) -> Option<UiCommand> {
+        if self.standalone {
+            self.set_banner("Управление подпиской доступно при запущенной службе Hop.", true, now);
+            return None;
+        }
+        self.screen = Screen::Subscription;
+        if self.subscription.busy {
+            return None;
+        }
+        Some(self.subscription.request(crate::subscription::Action::Status))
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Option<UiCommand> {
         if key.kind == KeyEventKind::Release {
             return None;
@@ -867,10 +887,22 @@ impl App {
             Screen::Main => self.handle_main_key(key, now),
             Screen::Settings => self.handle_settings_key(key),
             Screen::Logs => self.handle_logs_key(key),
+            Screen::Subscription => {
+                if key.code == KeyCode::Esc && self.subscription.path.is_none() {
+                    self.screen = Screen::Main;
+                    None
+                } else {
+                    self.subscription.key(key)
+                }
+            }
         }
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if self.screen == Screen::Subscription && let Some(path) = self.subscription.path.as_mut() {
+            path.insert_str(text);
+            return;
+        }
         if self.screen == Screen::Settings
             && let Some(form) = self.settings_form.as_mut()
             && form.picker.is_none()
@@ -947,6 +979,7 @@ impl App {
                 None
             }
             KeyCode::Char('l') => Some(self.open_logs()),
+            KeyCode::Char('b') => self.open_subscription(now),
             KeyCode::Char('d') => Some(UiCommand::CopyDiagnostics),
             _ => None,
         }
@@ -1275,6 +1308,7 @@ impl App {
                 None
             }
             ClickAction::OpenLogs => Some(self.open_logs()),
+            ClickAction::OpenSubscription => self.open_subscription(now),
             ClickAction::CopyDiagnostics => Some(UiCommand::CopyDiagnostics),
             ClickAction::Quit => {
                 self.should_quit = true;
@@ -1335,6 +1369,7 @@ impl App {
             Screen::Main => self.render_main(frame, area),
             Screen::Settings => self.render_settings(frame, area),
             Screen::Logs => self.render_logs(frame, area),
+            Screen::Subscription => self.subscription.render(frame, area),
         }
     }
 
@@ -1630,7 +1665,7 @@ impl App {
     fn render_main_footer(&mut self, frame: &mut Frame, area: Rect) {
         let diag_label = match &self.copy_feedback {
             Some(fb) if fb.slot == CopySlot::Diagnostics => fb.badge.label(),
-            _ => "Диагностика",
+            _ => "Отчёт",
         };
         let diag_color = match &self.copy_feedback {
             Some(fb) if fb.slot == CopySlot::Diagnostics => Color::Green,
@@ -1640,12 +1675,13 @@ impl App {
         let row1 = [
             ("[r]", " Проверить", ClickAction::CheckNow, Color::White),
             ("[s]", " Настройки", ClickAction::OpenSettings, Color::White),
-            ("[l]", " Журнал", ClickAction::OpenLogs, Color::White),
+            ("[b]", " Подписка", ClickAction::OpenSubscription, Color::White),
         ];
         let row2 = [
             ("[d]", diag_label, ClickAction::CopyDiagnostics, diag_color),
             ("[q]", " Выход", ClickAction::Quit, Color::White),
-            ("[X]", " Стоп службы", ClickAction::StopService, Color::Red),
+            ("[l]", " Журнал", ClickAction::OpenLogs, Color::White),
+            ("[X]", " Стоп", ClickAction::StopService, Color::Red),
         ];
 
         let mut lines = Vec::with_capacity(2);
@@ -2435,6 +2471,7 @@ fn has_any_server(snap: &SnapshotDto) -> bool {
         || snap.own_udp_name.is_some()
         || snap.fallback_name.is_some()
         || snap.proxy_name.is_some()
+        || snap.subscription_active
 }
 
 pub fn snapshot_level(dto: &SnapshotDto) -> Level {
@@ -2454,6 +2491,8 @@ pub fn snapshot_level(dto: &SnapshotDto) -> Level {
     snap.fallback_check = dto.fallback_check.map(dto_to_check);
     snap.proxy_check = dto.proxy_check.map(dto_to_check);
     snap.config_error = dto.config_error.clone();
+    snap.subscription_active = dto.subscription_active;
+    snap.subscription_healthy = dto.subscription_healthy;
     snap.level()
 }
 
@@ -2498,6 +2537,7 @@ fn active_exit_label(snap: &SnapshotDto) -> String {
             Some(n) => format!("Прокси · {n}"),
             None => "Прокси".to_string(),
         },
+        None if snap.subscription_active => "Подписка для выбранных сервисов".to_string(),
         None => {
             if snap.singbox.ready {
                 "Ожидание проверки…".to_string()
@@ -2634,6 +2674,7 @@ mod linux_runner {
     use crate::paths::{LinuxPaths, expand_user_path};
     use crate::platform::LinuxPlatform;
     use crate::service::{self, ServiceManager};
+    use crate::subscription::{Action as SubscriptionAction, Reply as SubscriptionReply};
     use crate::sysproxy;
 
     static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -2701,6 +2742,7 @@ mod linux_runner {
         ImportProfileResult(Result<(bool, UserConfigDto), String>),
         DetectedProxies(Result<Vec<DetectedProxyDto>, String>),
         Diagnostics(Result<String, String>),
+        SubscriptionResult(Result<SubscriptionReply, String>, bool),
         CommandError(String),
         LogsLoaded(Option<String>, Option<String>),
         Disconnected,
@@ -2883,6 +2925,7 @@ mod linux_runner {
                     BackendMsg::Diagnostics(Err(e)) => {
                         app.set_banner(format!("Диагностика: {e}"), true, now);
                     }
+                    BackendMsg::SubscriptionResult(result, checking) => app.subscription.receive(result, checking),
                     BackendMsg::CommandError(e) => {
                         app.set_banner(e, true, now);
                     }
@@ -3157,6 +3200,29 @@ mod linux_runner {
                     let _ = tx.send(BackendMsg::ImportProfileResult(res));
                 });
             }
+            cmd @ (UiCommand::Subscription(_) | UiCommand::ImportSubscription(_)) => {
+                let b = backend.clone();
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    let checking = matches!(&cmd, UiCommand::Subscription(SubscriptionAction::Check));
+                    let result = (|| -> Result<SubscriptionReply> {
+                        let Backend::Daemon { paths } = b.as_ref() else {
+                            anyhow::bail!("Для управления подпиской запустите службу Hop");
+                        };
+                        let action = match cmd {
+                            UiCommand::Subscription(action) => action,
+                            UiCommand::ImportSubscription(path) => {
+                                let path = expand_user_path(&path);
+                                let file = std::fs::File::open(path).context("Не удалось открыть файл подписки")?;
+                                SubscriptionAction::Import(crate::subscription::read_source(file)?)
+                            }
+                            _ => unreachable!(),
+                        };
+                        crate::subscription::request(paths, action)
+                    })();
+                    let _ = tx.send(BackendMsg::SubscriptionResult(result.map_err(|err| err.to_string()), checking));
+                });
+            }
             UiCommand::CopyDiagnostics => {
                 let b = backend.clone();
                 let tx = tx.clone();
@@ -3230,6 +3296,8 @@ mod tests {
                 checked_at_hm: Some("12:34".into()),
                 config_error: None,
                 available_update: None,
+                subscription_active: false,
+                subscription_healthy: None,
             },
             config: UserConfigDto {
                 own_link: "vless://uuid@tcp.example:443".into(),

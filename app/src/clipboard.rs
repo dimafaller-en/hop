@@ -2,17 +2,18 @@
 
 use std::time::Duration;
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::w;
 
 const CF_UNICODETEXT_FMT: u32 = 13;
+const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
 
 struct TempWindow(Option<HWND>);
 
@@ -33,6 +34,28 @@ impl Drop for ClipboardGuard {
         unsafe {
             let _ = CloseClipboard();
         }
+    }
+}
+
+/// Читает текст без изменения буфера обмена. Может ждать отложенной выдачи данных.
+pub fn read_text() -> Option<String> {
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let _guard = ClipboardGuard;
+        let memory = HGLOBAL(GetClipboardData(CF_UNICODETEXT_FMT).ok()?.0);
+        let size = GlobalSize(memory);
+        if !(2..=MAX_READ_BYTES).contains(&size) {
+            return None;
+        }
+        let ptr = GlobalLock(memory).cast::<u16>();
+        if ptr.is_null() {
+            return None;
+        }
+        let text = std::slice::from_raw_parts(ptr, size / 2);
+        let result = text.iter().position(|&ch| ch == 0)
+            .and_then(|end| String::from_utf16(&text[..end]).ok());
+        let _ = GlobalUnlock(memory);
+        result
     }
 }
 

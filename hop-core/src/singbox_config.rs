@@ -1080,6 +1080,7 @@ pub fn build_for_paths(o: &Options, paths: &CorePaths) -> Result<Value> {
     }
     let endpoint = o.smart_dns.enabled.then(|| o.smart_dns.endpoint()).transpose()?;
     let mut cfg = build_config(o, endpoint.as_ref());
+    crate::subscription::configure(&mut cfg, paths, o)?;
     if paths.logs_dir != paths.data_dir.join("logs") {
         let log_path = std::path::absolute(paths.sing_box_log())?;
         let Some(log_str) = log_path.to_str() else {
@@ -1127,6 +1128,10 @@ pub fn write_and_check(paths: &CorePaths, cfg: &Value) -> Result<()> {
     };
     if !out.status.success() {
         let _ = std::fs::remove_file(&new);
+        if cfg["inbounds"].as_array().is_some_and(|list| list.iter().any(|v|
+            v["tag"].as_str().is_some_and(|tag| tag.starts_with("sub-probe-")))) {
+            bail!("sing-box не принял настройки. Проверьте параметры серверов и подписку.");
+        }
         let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if msg.is_empty() {
             msg = String::from_utf8_lossy(&out.stdout).trim().to_string();

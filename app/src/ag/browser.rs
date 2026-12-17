@@ -35,22 +35,45 @@ pub(super) struct Observation {
 }
 
 const CHROMIUM: &[(&str, &str, &str)] = &[
-    ("Chrome", r"Software\Policies\Google\Chrome", r"Google\Chrome\User Data\Local State"),
-    ("Edge", r"Software\Policies\Microsoft\Edge", r"Microsoft\Edge\User Data\Local State"),
-    ("Brave", r"Software\Policies\BraveSoftware\Brave", r"BraveSoftware\Brave-Browser\User Data\Local State"),
-    ("Chromium", r"Software\Policies\Chromium", r"Chromium\User Data\Local State"),
+    (
+        "Chrome",
+        r"Software\Policies\Google\Chrome",
+        r"Google\Chrome\User Data\Local State",
+    ),
+    (
+        "Edge",
+        r"Software\Policies\Microsoft\Edge",
+        r"Microsoft\Edge\User Data\Local State",
+    ),
+    (
+        "Brave",
+        r"Software\Policies\BraveSoftware\Brave",
+        r"BraveSoftware\Brave-Browser\User Data\Local State",
+    ),
+    (
+        "Chromium",
+        r"Software\Policies\Chromium",
+        r"Chromium\User Data\Local State",
+    ),
 ];
 
 pub(super) fn read() -> Vec<Observation> {
     let mut found = Vec::new();
     let local = std::env::var_os("LOCALAPPDATA");
     for &(name, key, path) in CHROMIUM {
-        for (root, scope) in [(HKEY_LOCAL_MACHINE, "политика компьютера"), (HKEY_CURRENT_USER, "политика пользователя")] {
-            let Ok(key) = RegKey::predef(root).open_subkey_with_flags(key, KEY_READ) else { continue };
+        for (root, scope) in [
+            (HKEY_LOCAL_MACHINE, "политика компьютера"),
+            (HKEY_CURRENT_USER, "политика пользователя"),
+        ] {
+            let Ok(key) = RegKey::predef(root).open_subkey_with_flags(key, KEY_READ) else {
+                continue;
+            };
             if let Ok(mode) = key.get_value::<String, _>("DnsOverHttpsMode") {
                 found.push(dns_observation(name, scope, &mode));
             }
-            let proxy = key.get_value::<String, _>("ProxySettings").ok()
+            let proxy = key
+                .get_value::<String, _>("ProxySettings")
+                .ok()
                 .and_then(|raw| serde_json::from_str::<ProxyPolicy>(&raw).ok())
                 .map(|policy| policy.mode)
                 .filter(|mode| !mode.is_empty())
@@ -65,11 +88,18 @@ pub(super) fn read() -> Vec<Observation> {
             found.push(dns_observation(name, "сохранённая настройка", &mode));
         }
     }
-    for (root, scope) in [(HKEY_LOCAL_MACHINE, "политика компьютера"), (HKEY_CURRENT_USER, "политика пользователя")] {
+    for (root, scope) in [
+        (HKEY_LOCAL_MACHINE, "политика компьютера"),
+        (HKEY_CURRENT_USER, "политика пользователя"),
+    ] {
         let Ok(key) = RegKey::predef(root)
             .open_subkey_with_flags(r"Software\Policies\Mozilla\Firefox\DNSOverHTTPS", KEY_READ)
-        else { continue };
-        let Ok(enabled) = key.get_value::<u32, _>("Enabled") else { continue };
+        else {
+            continue;
+        };
+        let Ok(enabled) = key.get_value::<u32, _>("Enabled") else {
+            continue;
+        };
         let mode = match (enabled, key.get_value::<u32, _>("Fallback").ok()) {
             (0, _) => "off",
             (1, Some(0)) => "secure",
@@ -86,7 +116,9 @@ pub(super) fn windows_has_dns_policy() -> bool {
     [
         r"Software\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig",
         r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig",
-    ].iter().any(|path| {
+    ]
+    .iter()
+    .any(|path| {
         RegKey::predef(HKEY_LOCAL_MACHINE)
             .open_subkey_with_flags(path, KEY_READ)
             .is_ok_and(|key| key.enum_keys().next().is_some_and(|result| result.is_ok()))
@@ -113,7 +145,12 @@ fn dns_observation(browser: &'static str, source: &'static str, mode: &str) -> O
         "off" => ("DoH выключен", false),
         _ => ("неизвестный режим DoH", false),
     };
-    Observation { browser, source, text, can_bypass }
+    Observation {
+        browser,
+        source,
+        text,
+        can_bypass,
+    }
 }
 
 fn proxy_observation(browser: &'static str, source: &'static str, mode: &str) -> Observation {
@@ -125,5 +162,10 @@ fn proxy_observation(browser: &'static str, source: &'static str, mode: &str) ->
         "pac_script" => ("использовать PAC из политики", true),
         _ => ("неизвестный режим прокси", false),
     };
-    Observation { browser, source, text, can_bypass }
+    Observation {
+        browser,
+        source,
+        text,
+        can_bypass,
+    }
 }

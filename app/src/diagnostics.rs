@@ -94,7 +94,8 @@ impl Drop for OpenGuard {
 }
 
 pub fn open(core: Arc<Core>) {
-    let mut guard = match HWND_OPEN.compare_exchange(0, OPENING, Ordering::SeqCst, Ordering::SeqCst) {
+    let mut guard = match HWND_OPEN.compare_exchange(0, OPENING, Ordering::SeqCst, Ordering::SeqCst)
+    {
         Ok(_) => OpenGuard(OPENING),
         Err(raw) if raw > 0 => {
             let hwnd = HWND(raw as *mut _);
@@ -150,8 +151,11 @@ unsafe fn initial_rect() -> (i32, i32, i32, i32) {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let work = if GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut monitor)
-            .as_bool()
+        let work = if GetMonitorInfoW(
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        )
+        .as_bool()
         {
             monitor.rcWork
         } else {
@@ -203,7 +207,11 @@ unsafe fn run(source: Source, guard: Option<&mut OpenGuard>) -> windows::core::R
             recovery_status: false,
             completions: Arc::new(Mutex::new(Vec::new())),
             dark,
-            background: if dark { CreateSolidBrush(rgb(28, 28, 28)) } else { HBRUSH::default() },
+            background: if dark {
+                CreateSolidBrush(rgb(28, 28, 28))
+            } else {
+                HBRUSH::default()
+            },
             report_font: make_font("Consolas", 14),
         });
         let (x, y, width, height) = initial_rect();
@@ -261,8 +269,17 @@ unsafe fn ctx<'a>(hwnd: HWND) -> Option<&'a mut Ctx> {
 unsafe fn layout(hwnd: HWND) {
     unsafe {
         let Some([report, status, refresh, copy, recover, close]) = ctx(hwnd).map(|c| {
-            [c.report_view, c.status, c.refresh, c.copy, c.recover, c.close]
-        }) else { return };
+            [
+                c.report_view,
+                c.status,
+                c.refresh,
+                c.copy,
+                c.recover,
+                c.close,
+            ]
+        }) else {
+            return;
+        };
         let mut rect = RECT::default();
         if GetClientRect(hwnd, &mut rect).is_err() {
             return;
@@ -275,7 +292,11 @@ unsafe fn layout(hwnd: HWND) {
         let inside = (width - pad * 2).max(1);
         let bottom_row = (height - pad - button_height).max(0);
         let narrow = inside < 488;
-        let top_row = if narrow { (bottom_row - button_height - gap).max(0) } else { bottom_row };
+        let top_row = if narrow {
+            (bottom_row - button_height - gap).max(0)
+        } else {
+            bottom_row
+        };
         let status_y = (top_row - if narrow { 40 } else { 28 }).max(0);
         let _ = MoveWindow(report, pad, pad, inside, (status_y - pad * 2).max(1), false);
         let _ = MoveWindow(status, pad, status_y, inside, top_row - status_y, false);
@@ -292,7 +313,12 @@ unsafe fn layout(hwnd: HWND) {
             let _ = MoveWindow(recover, pad + 242, top_row, 154, button_height, false);
             let _ = MoveWindow(close, width - pad - 84, top_row, 84, button_height, false);
         }
-        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+        );
     }
 }
 
@@ -302,9 +328,14 @@ unsafe fn update_buttons(hwnd: HWND) {
             [
                 (c.refresh, !c.refreshing && !c.recovering),
                 (c.copy, !c.report.is_empty()),
-                (c.recover, !c.recovering && c.source.recovery_core().is_some()),
+                (
+                    c.recover,
+                    !c.recovering && c.source.recovery_core().is_some(),
+                ),
             ]
-        }) else { return };
+        }) else {
+            return;
+        };
         for (button, enabled) in buttons {
             let _ = EnableWindow(button, enabled);
         }
@@ -335,7 +366,9 @@ unsafe fn start_refresh(hwnd: HWND) {
             return;
         }
         let source = c.source.clone();
-        match start_worker(hwnd, c.completions.clone(), move || Completion::Report(source.report())) {
+        match start_worker(hwnd, c.completions.clone(), move || {
+            Completion::Report(source.report())
+        }) {
             Ok(()) => {
                 c.refreshing = true;
                 c.recovery_status = false;
@@ -344,7 +377,10 @@ unsafe fn start_refresh(hwnd: HWND) {
             }
             Err(error) => {
                 log(format!("не удалось запустить сбор диагностики: {error}"));
-                set_text(c.status, "Не удалось запустить сбор отчёта. Попробуйте ещё раз.");
+                set_text(
+                    c.status,
+                    "Не удалось запустить сбор отчёта. Попробуйте ещё раз.",
+                );
             }
         }
     }
@@ -364,11 +400,19 @@ fn recover_hop_proxy(core: &Core) -> anyhow::Result<()> {
 unsafe fn start_recovery(hwnd: HWND) {
     unsafe {
         let Some(core) = ctx(hwnd).and_then(|c| {
-            if c.recovering { None } else { c.source.recovery_core() }
-        }) else { return };
+            if c.recovering {
+                None
+            } else {
+                c.source.recovery_core()
+            }
+        }) else {
+            return;
+        };
         if MessageBoxW(
             Some(hwnd),
-            w!("Hop выключит свой системный прокси и восстановит прежние параметры прокси Windows, если они доступны.\n\nПродолжить?"),
+            w!(
+                "Hop выключит свой системный прокси и восстановит прежние параметры прокси Windows, если они доступны.\n\nПродолжить?"
+            ),
             w!("Восстановить интернет"),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
         ) != IDYES
@@ -376,7 +420,9 @@ unsafe fn start_recovery(hwnd: HWND) {
             return;
         }
         let Some(c) = ctx(hwnd) else { return };
-        match start_worker(hwnd, c.completions.clone(), move || Completion::Recovery(recover_hop_proxy(&core))) {
+        match start_worker(hwnd, c.completions.clone(), move || {
+            Completion::Recovery(recover_hop_proxy(&core))
+        }) {
             Ok(()) => {
                 c.recovering = true;
                 c.recovery_status = true;
@@ -384,8 +430,13 @@ unsafe fn start_recovery(hwnd: HWND) {
                 update_buttons(hwnd);
             }
             Err(error) => {
-                log(format!("не удалось запустить восстановление прокси: {error}"));
-                set_text(c.status, "Не удалось запустить восстановление. Попробуйте ещё раз.");
+                log(format!(
+                    "не удалось запустить восстановление прокси: {error}"
+                ));
+                set_text(
+                    c.status,
+                    "Не удалось запустить восстановление. Попробуйте ещё раз.",
+                );
             }
         }
     }
@@ -393,7 +444,8 @@ unsafe fn start_recovery(hwnd: HWND) {
 
 unsafe fn finish_work(hwnd: HWND) {
     unsafe {
-        let Some(results) = ctx(hwnd).map(|c| std::mem::take(&mut *c.completions.lock().unwrap())) else {
+        let Some(results) = ctx(hwnd).map(|c| std::mem::take(&mut *c.completions.lock().unwrap()))
+        else {
             return;
         };
         for result in results {
@@ -418,7 +470,9 @@ unsafe fn finish_work(hwnd: HWND) {
                 Completion::Recovery(result) => {
                     c.recovering = false;
                     let status = match result {
-                        Ok(()) => "Прокси Hop выключен. Обновите отчёт, чтобы проверить подключение.",
+                        Ok(()) => {
+                            "Прокси Hop выключен. Обновите отчёт, чтобы проверить подключение."
+                        }
                         Err(error) => {
                             log(format!("не удалось восстановить системный прокси: {error}"));
                             "Не удалось восстановить настройки прокси. Попробуйте ещё раз."
@@ -443,7 +497,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
                     hwnd,
                     w!("EDIT"),
                     "",
-                    WS_TABSTOP.0 | WS_VSCROLL.0 | WS_HSCROLL.0
+                    WS_TABSTOP.0
+                        | WS_VSCROLL.0
+                        | WS_HSCROLL.0
                         | (ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY) as u32,
                     WS_EX_CLIENTEDGE.0,
                     (0, 0, 0, 0),
@@ -451,17 +507,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
                 );
                 let report_font = (*state).report_font;
                 if !report_font.is_invalid() {
-                    SendMessageW(report_view, WM_SETFONT, Some(WPARAM(report_font.0 as usize)), Some(LPARAM(1)));
+                    SendMessageW(
+                        report_view,
+                        WM_SETFONT,
+                        Some(WPARAM(report_font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
                 }
                 let status = child(hwnd, w!("STATIC"), "", 0, 0, (0, 0, 0, 0), ID_STATUS);
-                let button = |label, id| {
-                    child(hwnd, w!("BUTTON"), label, WS_TABSTOP.0, 0, (0, 0, 0, 0), id)
-                };
+                let button =
+                    |label, id| child(hwnd, w!("BUTTON"), label, WS_TABSTOP.0, 0, (0, 0, 0, 0), id);
                 let refresh = button("Обновить", ID_REFRESH);
                 let copy = button("Скопировать отчёт", ID_COPY);
                 let recover = button("Восстановить интернет", ID_RECOVER);
                 let close = button("Закрыть", ID_CLOSE);
-                if [report_view, status, refresh, copy, recover, close].iter().any(HWND::is_invalid) {
+                if [report_view, status, refresh, copy, recover, close]
+                    .iter()
+                    .any(HWND::is_invalid)
+                {
                     return LRESULT(-1);
                 }
                 let c = &mut *state;
@@ -509,7 +572,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
                         }
                     }
                     ID_RECOVER => start_recovery(hwnd),
-                    ID_CLOSE => { let _ = DestroyWindow(hwnd); }
+                    ID_CLOSE => {
+                        let _ = DestroyWindow(hwnd);
+                    }
                     _ => {}
                 }
                 LRESULT(0)

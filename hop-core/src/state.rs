@@ -101,6 +101,8 @@ pub enum Level {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub singbox: ProcStatus,
+    pub subscription_active: bool,
+    pub subscription_healthy: Option<bool>,
     /// Выбор пользователя (Авто / TCP / UDP).
     pub setting: ExitSetting,
     /// Какие сервисы включены для проверки.
@@ -133,6 +135,8 @@ impl Snapshot {
     ) -> Snapshot {
         Snapshot {
             singbox: ProcStatus::default(),
+            subscription_active: false,
+            subscription_healthy: None,
             setting,
             targets,
             own_name,
@@ -168,7 +172,7 @@ impl Snapshot {
     }
 
     pub fn has_any(&self) -> bool {
-        self.has_own() || self.has_own_udp() || self.has_proxy()
+        self.has_own() || self.has_own_udp() || self.has_proxy() || self.subscription_active
     }
 
     pub fn check_of(&self, k: ExitKind) -> Option<ExitCheck> {
@@ -199,6 +203,14 @@ impl Snapshot {
         }
         if self.singbox.error.is_some() {
             return Level::Red;
+        }
+        if self.subscription_active && self.running() {
+            match self.subscription_healthy {
+                Some(false) => return Level::Red,
+                Some(true) if self.current.is_none() => return Level::Green,
+                None => return Level::Gray,
+                _ => {}
+            }
         }
         let Some(cur) = self.current else {
             return Level::Gray;

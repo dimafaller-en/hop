@@ -162,13 +162,14 @@ pub fn log_iface(iface: &Option<String>) {
 }
 
 pub struct Core {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     supervisor: Arc<dyn SingBoxController>,
     pac: Mutex<Option<PacServer>>,
     sni: Mutex<Option<SniServer>>,
     tx: Sender<Msg>,
     checker: Mutex<Option<JoinHandle<()>>>,
     magic: Mutex<Option<crate::magic::Worker>>,
+    pub(crate) subscription_worker: crate::subscription::Worker,
     updater: Mutex<Option<updater::UpdaterHandle>>,
     ads: Mutex<Option<AdsHandle>>,
 }
@@ -272,7 +273,7 @@ pub(crate) fn apply_config_locked(shared: &Shared) -> Result<()> {
     let own = parse_stored(&servers);
     let udp = parse_stored_udp(&servers);
     let proxy = parse_stored_proxy(&servers);
-    if own.is_none() && udp.is_none() && proxy.is_none() {
+    if own.is_none() && udp.is_none() && proxy.is_none() && !shared.state.snapshot().subscription_active {
         return Ok(());
     }
     let iface = shared.bound_iface.lock().unwrap().clone();
@@ -350,7 +351,8 @@ impl Core {
         let proxy_name = proxy
             .as_ref()
             .map(|p| stored_name(&servers.proxy, p.display_name()));
-        let has_any = own.is_some() || own_udp.is_some() || proxy.is_some();
+        let subscription_active = crate::subscription::active(&paths).unwrap_or(true);
+        let has_any = own.is_some() || own_udp.is_some() || proxy.is_some() || subscription_active;
         let default_exit = pick_default_exit(
             settings.exit,
             own.is_some(),
@@ -369,6 +371,7 @@ impl Core {
             .with_proxy_name(proxy_name),
         ));
         state.update(|s| {
+            s.subscription_active = subscription_active;
             s.current = default_exit;
             s.fallback_name = fallback.as_ref().map(|l| stored_name(&servers.fallback, l.display_name()));
         });
@@ -521,6 +524,7 @@ impl Core {
         let ads_handle = ads::spawn(shared.clone());
         let magic = crate::magic::Worker::start(shared.clone());
         Ok(Core {
+            subscription_worker: crate::subscription::Worker::start(shared.clone()),
             shared,
             magic: Mutex::new(Some(magic)),
             supervisor,
@@ -589,6 +593,11 @@ impl Core {
     }
 
     fn save_config_with_profile(&self, input: UserConfig, imported: Option<&Settings>) -> Result<()> {
+        let _serial = self.shared.server_lock.lock().unwrap();
+        self.save_locked(input, imported)
+    }
+
+    pub(crate) fn save_locked(&self, input: UserConfig, imported: Option<&Settings>) -> Result<()> {
         // Do not apply unrelated DNS options before the Smart DNS route and
         // the selected servers have passed validation.
         let apply_import = |st: &mut Settings| {
@@ -600,7 +609,6 @@ impl Core {
                 }
             }
         };
-        let _serial = self.shared.server_lock.lock().unwrap();
         validate_ports(input.main_port, input.antigravity_port)?;
         if !input.check_targets.any() {
             bail!("Выберите хотя бы один сервис для проверки (Anthropic, OpenAI или Antigravity)");
@@ -700,7 +708,8 @@ impl Core {
             probe_st.effective_domains()
         };
 
-        if new_servers.is_empty() {
+        let subscription_active = crate::subscription::active(&self.shared.paths)?;
+        if new_servers.is_empty() && !subscription_active {
             self.shared.config_gen.fetch_add(1, Ordering::SeqCst);
             new_servers.save(&self.shared.paths.servers())?;
             {
@@ -763,6 +772,8 @@ impl Core {
                 s.proxy_check = None;
                 s.checked_at = None;
                 s.current = None;
+                s.subscription_active = false;
+                s.subscription_healthy = None;
                 s.config_error = None;
             });
             log("все серверы удалены");
@@ -899,6 +910,7 @@ impl Core {
             s.own_check = None;
             s.own_udp_check = None;
             s.proxy_check = None;
+            s.subscription_active = subscription_active;
             s.current = default_exit;
             s.config_error = None;
         });
@@ -1092,7 +1104,7 @@ impl Core {
     /// Включить или выключить блокировку рекламы через DNS Hop.
     pub fn set_ads_block(&self, on: bool) -> Result<()> {
         let _serial = self.shared.server_lock.lock().unwrap();
-        let has_servers = !self.shared.servers.lock().unwrap().is_empty();
+        let has_servers = self.shared.state.snapshot().has_any();
         let st_snapshot = {
             let mut st = self.shared.settings.lock().unwrap();
             st.ads_block = on;
@@ -1160,6 +1172,7 @@ impl Core {
 
     /// «Выйти»: сначала остановить проверки и sing-box, затем вернуть системный прокси.
     pub fn shutdown(&self) {
+        self.subscription_worker.stop();
         if let Some(mut a) = self.ads.lock().unwrap().take() {
             a.signal_stop();
         }

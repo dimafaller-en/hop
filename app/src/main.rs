@@ -10,6 +10,7 @@ mod netif;
 mod paths;
 mod platform;
 mod popover;
+mod subscriptions;
 mod supervisor;
 mod sysproxy;
 mod syswatch;
@@ -277,7 +278,13 @@ fn main() {
                 }
                 PopAction::OpenSettings => dialog::open(core_loop.clone()),
                 PopAction::OpenDiagnostics => diagnostics::open(core_loop.clone()),
-                PopAction::CheckNow => core_loop.check_now(),
+                PopAction::OpenSubscription => subscriptions::open(core_loop.clone()),
+                PopAction::CheckNow => {
+                    core_loop.check_now();
+                    if core_loop.snapshot().subscription_active {
+                        core_loop.check_subscription();
+                    }
+                }
                 PopAction::OpenLog => logview::open(core_loop.paths().app_log()),
                 PopAction::OpenConfig => shell_open(&core_loop.paths().config()),
                 PopAction::ToggleAutorun => {
@@ -309,6 +316,7 @@ fn main() {
                 PopAction::Quit => {
                     popover::close();
                     diagnostics::close();
+                    subscriptions::close();
                     *tray_ref = None;
                     if let Some(mut sw) = syswatch.take() {
                         sw.stop();
@@ -333,7 +341,7 @@ fn main() {
                     Ok(t) => {
                         apply(&t, &last);
                         tray = Some(t);
-                        if !last.has_any() {
+                        if !last.has_any() && !last.subscription_active {
                             dialog::open(core_loop.clone());
                         }
                     }

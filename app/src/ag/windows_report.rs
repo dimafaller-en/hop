@@ -28,14 +28,23 @@ pub(super) fn inspect(ports: &Ports, main: u16, ag: u16, wants_pac: bool, ready:
     let pac = loopback(ports, PORT_PAC);
     let pac_owned = pac.flatten() == Some(std::process::id());
 
-    for (name, listener) in [("Основной вход Hop", main_listener), ("Вход Antigravity", ag_listener)] {
+    for (name, listener) in [
+        ("Основной вход Hop", main_listener),
+        ("Вход Antigravity", ag_listener),
+    ] {
         out.line(name, listening(listener));
     }
     if ready && (main_listener == Some(None) || ag_listener == Some(None)) {
-        out.summary.push("Один из прокси-входов Hop не слушает TCP.");
+        out.summary
+            .push("Один из прокси-входов Hop не слушает TCP.");
     }
-    if main_listener.flatten().zip(ag_listener.flatten()).is_some_and(|(a, b)| a != b) {
-        out.summary.push("Основной вход и вход Antigravity заняты разными процессами.");
+    if main_listener
+        .flatten()
+        .zip(ag_listener.flatten())
+        .is_some_and(|(a, b)| a != b)
+    {
+        out.summary
+            .push("Основной вход и вход Antigravity заняты разными процессами.");
     }
 
     match crate::sysproxy::read() {
@@ -49,18 +58,33 @@ pub(super) fn inspect(ports: &Ports, main: u16, ag: u16, wants_pac: bool, ready:
             };
             out.line("Системный PAC", state);
             if hop_pac && pac == Some(None) {
-                out.summary.push("В Windows включён PAC Hop, его локальный сервер остановлен.");
+                out.summary
+                    .push("В Windows включён PAC Hop, его локальный сервер остановлен.");
             } else if hop_pac && pac.flatten().is_some() && !pac_owned {
-                out.summary.push("Системный PAC Hop указывает на порт другого процесса.");
+                out.summary
+                    .push("Системный PAC Hop указывает на порт другого процесса.");
             } else if wants_pac && !hop_pac {
-                out.summary.push("Hop должен установить системный PAC, в Windows он не применён.");
+                out.summary
+                    .push("Hop должен установить системный PAC, в Windows он не применён.");
             } else if !wants_pac && hop_pac {
-                out.summary.push("В настройках Hop системный прокси выключен, в Windows остался PAC Hop.");
+                out.summary
+                    .push("В настройках Hop системный прокси выключен, в Windows остался PAC Hop.");
             }
-            out.line("Сервер PAC Hop", if pac_owned { "слушает" } else { listening(pac) });
+            out.line(
+                "Сервер PAC Hop",
+                if pac_owned {
+                    "слушает"
+                } else {
+                    listening(pac)
+                },
+            );
             if config.flags & PROXY_TYPE_PROXY != 0 {
                 out.line("Ручной системный прокси", "включён");
-                for segment in config.server.split(';').filter(|entry| !entry.trim().is_empty()) {
+                for segment in config
+                    .server
+                    .split(';')
+                    .filter(|entry| !entry.trim().is_empty())
+                {
                     let target = segment.split_once('=').map_or(segment, |(_, value)| value);
                     append_proxy(&mut out, "Адрес ручного прокси", target, ports, main, ag);
                 }
@@ -79,26 +103,40 @@ pub(super) fn inspect(ports: &Ports, main: u16, ag: u16, wants_pac: bool, ready:
     out.line("Локальный DNS Hop по UDP", listening(udp));
     out.line("Локальный TLS-пересыльщик", listening(sni));
     if sni.flatten().is_some_and(|pid| pid != std::process::id()) {
-        out.summary.push("Порт локального TLS-пересыльщика занят другим процессом.");
+        out.summary
+            .push("Порт локального TLS-пересыльщика занят другим процессом.");
     }
-    let proxy_owner = main_listener.flatten().filter(|pid| Some(*pid) == ag_listener.flatten());
+    let proxy_owner = main_listener
+        .flatten()
+        .filter(|pid| Some(*pid) == ag_listener.flatten());
     if let Some(pid) = proxy_owner
         && loopback(ports, PORT_CLASH).flatten() == Some(pid)
         && has_proxy_self_connection(pid, [main, ag]) == Some(true)
     {
-        out.summary.push("Процесс прокси подключён к собственному входу. Возможна петля прокси.");
+        out.summary
+            .push("Процесс прокси подключён к собственному входу. Возможна петля прокси.");
     }
     if let Some(hop_pid) = proxy_owner
-        && [tcp.flatten(), udp.flatten()].into_iter().flatten().any(|pid| pid != hop_pid)
+        && [tcp.flatten(), udp.flatten()]
+            .into_iter()
+            .flatten()
+            .any(|pid| pid != hop_pid)
     {
-        out.summary.push("Локальный порт DNS занят процессом, отличным от слушателя входов Hop.");
+        out.summary
+            .push("Локальный порт DNS занят процессом, отличным от слушателя входов Hop.");
     }
 
     if let Some(network) = Network::read() {
         if !network.products.is_empty() {
-            out.line("Активные адаптеры известных VPN и туннелей", &network.products.into_iter().collect::<Vec<_>>().join(", "));
+            out.line(
+                "Активные адаптеры известных VPN и туннелей",
+                &network.products.into_iter().collect::<Vec<_>>().join(", "),
+            );
         }
-        out.line("Активные туннельные интерфейсы", &network.tunnels.to_string());
+        out.line(
+            "Активные туннельные интерфейсы",
+            &network.tunnels.to_string(),
+        );
         if network.broad_tunnel_route == Some(true) {
             out.summary.push("У туннельного адаптера есть маршрут по умолчанию или маршрут на половину адресного пространства.");
         } else if network.broad_tunnel_route.is_none() {
@@ -112,7 +150,8 @@ pub(super) fn inspect(ports: &Ports, main: u16, ag: u16, wants_pac: bool, ready:
         };
         out.line("Системный DNS", dns_state);
         if network.hop_dns && udp == Some(None) {
-            out.summary.push("На активном адаптере указан DNS Hop, но его UDP-порт свободен.");
+            out.summary
+                .push("На активном адаптере указан DNS Hop, но его UDP-порт свободен.");
         }
     } else {
         out.line("Сетевые интерфейсы и системный DNS", "состояние недоступно");
@@ -134,11 +173,14 @@ pub(super) fn inspect(ports: &Ports, main: u16, ag: u16, wants_pac: bool, ready:
         && !value.trim().is_empty()
     {
         has_env = true;
-        out.line("NO_PROXY", if value.split(',').any(|host| host.trim() == "*") {
-            "содержит исключение для всех адресов"
-        } else {
-            "заданы исключения для прокси"
-        });
+        out.line(
+            "NO_PROXY",
+            if value.split(',').any(|host| host.trim() == "*") {
+                "содержит исключение для всех адресов"
+            } else {
+                "заданы исключения для прокси"
+            },
+        );
     }
     if has_env {
         out.line("Область переменных прокси", "окружение процесса Hop");
@@ -148,13 +190,20 @@ pub(super) fn inspect(ports: &Ports, main: u16, ag: u16, wants_pac: bool, ready:
 
     let browsers = browser::read();
     if browsers.iter().any(|b| b.can_bypass) {
-        out.summary.push("Есть настройка браузера, которая может обходить системный DNS или прокси Hop.");
+        out.summary
+            .push("Есть настройка браузера, которая может обходить системный DNS или прокси Hop.");
     }
     if browsers.is_empty() {
-        out.line("Защищённый DNS браузеров", "в проверенных политиках и настройках явный режим не найден");
+        out.line(
+            "Защищённый DNS браузеров",
+            "в проверенных политиках и настройках явный режим не найден",
+        );
     }
     for browser in browsers {
-        out.line(&format!("{} ({})", browser.browser, browser.source), browser.text);
+        out.line(
+            &format!("{} ({})", browser.browser, browser.source),
+            browser.text,
+        );
     }
 
     out
@@ -179,9 +228,14 @@ enum Target {
 }
 
 fn target(input: &str) -> Target {
-    let (scheme, rest) = input.trim().split_once("://").unwrap_or(("http", input.trim()));
+    let (scheme, rest) = input
+        .trim()
+        .split_once("://")
+        .unwrap_or(("http", input.trim()));
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     let default_port = match scheme.to_ascii_lowercase().as_str() {
         "https" => 443,
         "socks" | "socks4" | "socks5" | "socks5h" => 1080,
@@ -189,7 +243,11 @@ fn target(input: &str) -> Target {
     };
     let parts = if host.starts_with('[') {
         host.split_once(']').and_then(|(ip, after)| {
-            let port = if after.is_empty() { Some(default_port) } else { after.strip_prefix(':')?.parse().ok() };
+            let port = if after.is_empty() {
+                Some(default_port)
+            } else {
+                after.strip_prefix(':')?.parse().ok()
+            };
             port.map(|port| (&ip[1..], port))
         })
     } else if let Some((host, port)) = host.split_once(':') {
@@ -197,7 +255,9 @@ fn target(input: &str) -> Target {
     } else {
         Some((host, default_port))
     };
-    let Some((host, port)) = parts.filter(|(_, port)| *port != 0) else { return Target::Other };
+    let Some((host, port)) = parts.filter(|(_, port)| *port != 0) else {
+        return Target::Other;
+    };
     if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
         Target::Localhost(port)
     } else if let Ok(addr) = host.parse::<IpAddr>()
@@ -211,7 +271,11 @@ fn target(input: &str) -> Target {
 
 fn append_proxy(out: &mut Findings, label: &str, input: &str, ports: &Ports, main: u16, ag: u16) {
     let (port, listener, sni_address) = match target(input) {
-        Target::Loopback(ip, port) => (port, ports.tcp_listener(ip, port), ip == IpAddr::V4(HOP_DNS_IP)),
+        Target::Loopback(ip, port) => (
+            port,
+            ports.tcp_listener(ip, port),
+            ip == IpAddr::V4(HOP_DNS_IP),
+        ),
         Target::Localhost(port) => {
             let v4 = loopback(ports, port);
             let v6 = ports.tcp_listener(Ipv6Addr::LOCALHOST.into(), port);
@@ -229,7 +293,8 @@ fn append_proxy(out: &mut Findings, label: &str, input: &str, ports: &Ports, mai
     };
     if port == PORT_PAC || port == PORT_CLASH || (sni_address && matches!(port, 53 | 443)) {
         out.line(label, "цель — служебный порт Hop");
-        let reason = "Прокси указывает на служебный порт Hop. Этот порт не принимает запросы прокси.";
+        let reason =
+            "Прокси указывает на служебный порт Hop. Этот порт не принимает запросы прокси.";
         if !out.summary.contains(&reason) {
             out.summary.push(reason);
         }
@@ -243,7 +308,9 @@ fn append_proxy(out: &mut Findings, label: &str, input: &str, ports: &Ports, mai
                 out.summary.push(reason);
             }
         }
-        Some(Some(_)) if port == main || port == ag => out.line(label, "цель — порт входа Hop, порт слушает"),
+        Some(Some(_)) if port == main || port == ag => {
+            out.line(label, "цель — порт входа Hop, порт слушает")
+        }
         Some(Some(_)) => out.line(label, "другой локальный порт слушает"),
         None => out.line(label, "цель локальная, состояние порта недоступно"),
     }

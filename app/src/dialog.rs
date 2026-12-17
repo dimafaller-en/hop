@@ -312,12 +312,76 @@ unsafe fn is_checked(h: HWND) -> bool {
     unsafe { SendMessageW(h, BM_GETCHECK_MSG, Some(WPARAM(0)), Some(LPARAM(0))).0 != 0 }
 }
 
-unsafe fn get_text(h: HWND) -> String {
+pub(crate) unsafe fn get_text(h: HWND) -> String {
     unsafe {
         let n = GetWindowTextLengthW(h) as usize;
         let mut buf = vec![0u16; n + 1];
         let got = GetWindowTextW(h, &mut buf) as usize;
         String::from_utf16_lossy(&buf[..got])
+    }
+}
+
+// После DLGTEMPLATE идут WORD поля меню, класса окна и заголовка.
+#[repr(C, align(4))]
+struct DialogTemplate {
+    header: DLGTEMPLATE,
+    menu_class_title: [u16; 3],
+}
+
+pub(crate) unsafe fn native_dialog(
+    owner: Option<HWND>,
+    (width, height): (i16, i16),
+    proc: DLGPROC,
+    data: LPARAM,
+) -> windows::core::Result<isize> {
+    unsafe {
+        let template = DialogTemplate {
+            header: DLGTEMPLATE {
+                style: (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_CENTER) as u32,
+                cx: width,
+                cy: height,
+                ..Default::default()
+            },
+            menu_class_title: [0; 3],
+        };
+        let instance = GetModuleHandleW(None)?;
+        let result = DialogBoxIndirectParamW(
+            Some(instance.into()),
+            &template.header,
+            owner,
+            proc,
+            data,
+        );
+        if result == -1 {
+            Err(windows::core::Error::from_thread())
+        } else {
+            Ok(result)
+        }
+    }
+}
+
+/// Создать системный контрол с координатами в единицах шаблона диалога.
+pub(crate) unsafe fn dialog_child(
+    parent: HWND,
+    class: PCWSTR,
+    text: &str,
+    style: u32,
+    ex: u32,
+    (x, y, width, height): (i32, i32, i32, i32),
+    id: i32,
+) -> HWND {
+    unsafe {
+        let mut rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
+        let _ = MapDialogRect(parent, &mut rect);
+        child(
+            parent,
+            class,
+            text,
+            style,
+            ex,
+            (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
+            id,
+        )
     }
 }
 
