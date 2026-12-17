@@ -454,6 +454,50 @@ mod tests {
     }
 
     #[test]
+    fn subscription_cannot_override_protected_google_or_antigravity_ip() {
+        use crate::settings::{SmartDns, write_atomic};
+        use crate::singbox_config::{build_for_paths, MAGIC_SELECTOR};
+        let dir = std::env::temp_dir().join(format!("hop-google-sub-{}", std::process::id()));
+        let paths = CorePaths::from_home(&dir);
+        let sub = Subscription {
+            links: vec!["http://one.example.com:3128".into()],
+            choices: Choices { antigravity: "auto".into(), ..Default::default() },
+            ..Default::default()
+        };
+        write_atomic(&path(&paths), &serde_json::to_vec(&sub).unwrap()).unwrap();
+        let tcp = crate::trojan::TcpLink::parse("trojan://test@relay.example.com:443?sni=example.org").unwrap();
+        let proxy = crate::proxy_link::ProxyLink::parse("socks5://127.0.0.1:19080").unwrap();
+        for enabled in [false, true] {
+            for proxy_all_google in [false, true] {
+                let smart_dns = SmartDns { enabled, ..Default::default() };
+                let opt = Options {
+                    own: Some(&tcp), own_udp: None, fallback: Some(&tcp), proxy: Some(&proxy),
+                    proxy_check_port: None, default_exit: Some(crate::state::ExitKind::Proxy),
+                    secret: "test", bind_interface: None, main_port: 1500, antigravity_port: 1514,
+                    custom_domains: &[], proxy_all_google, smart_dns: &smart_dns, ads: None,
+                    dns_in: false, dns_redirect: false, dns_server: None, dns_bootstrap: None,
+                };
+                let cfg = build_for_paths(&opt, &paths).unwrap();
+                let rules = cfg["route"]["rules"].as_array().unwrap();
+                let ip = rules.iter().find(|r| r["rules"][0]["inbound"] == "antigravity-client"
+                    && r["rules"][1].get("ip_cidr").is_some()).unwrap();
+                assert_eq!(ip["outbound"], if enabled { MAGIC_SELECTOR } else { "sub-antigravity" });
+                let guarded = rules.iter().position(|r| r["rule_set"] == "smart-dns-google");
+                assert_eq!(guarded.is_some(), enabled);
+                if let Some(index) = guarded {
+                    assert_eq!(rules[index]["outbound"], MAGIC_SELECTOR);
+                    assert!(rules[..index].iter().all(|r| r["outbound"] != "sub-antigravity"));
+                    let protected = cfg["outbounds"].as_array().unwrap().iter()
+                        .find(|r| r["tag"] == MAGIC_SELECTOR).unwrap();
+                    assert_eq!(protected["outbounds"], json!(["own"]));
+                    assert_eq!(protected["default"], "own");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn validate_preferences_and_keep_server_identity_across_refresh() {
         let mut sub = Subscription {
             links: vec!["a#one".into(), "b".into()],

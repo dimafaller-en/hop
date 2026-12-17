@@ -823,6 +823,12 @@ fn build_config(o: &Options, smart_endpoint: Option<&url::Url>) -> Value {
     if smart.enabled {
         add_smart_dns_routes(&mut rules, smart);
     }
+    // На 443 сначала нужен resolve. На остальных портах оставляем тот же
+    // защищённый выход без подмены адреса. Правило стоит до общих маршрутов
+    // Google и подписки и исключает YouTube, кроме входа в аккаунт.
+    if smart.active_google() {
+        rules.push(json!({ "rule_set": SMART_DNS_GOOGLE, "outbound": MAGIC_SELECTOR }));
+    }
     if o.proxy_all_google {
         let mut matched = google.clone().expect("all Google enabled");
         matched["outbound"] = json!("antigravity");
@@ -841,17 +847,27 @@ fn build_config(o: &Options, smart_endpoint: Option<&url::Url>) -> Value {
             "outbound": "antigravity",
         }));
     }
-    // CONNECT по публичному IP без SNI тоже идёт через выход Antigravity.
-    // Для LAN и запросов по сторонним именам сохраняем обычный маршрут.
-    rules.push(json!({
+    // На выделенном входе Antigravity защищаем и публичный IP без имени.
+    // Если sniff уже распознал имя (например, YouTube), сохраняем прежний
+    // маршрут для него. LAN и соединения на основном входе не затрагиваем.
+    let ag_public_ip = json!({
         "type":"logical", "mode":"and",
         "rules":[
             {"inbound":"antigravity-client"},
-            {"ip_cidr":["0.0.0.0/0","::/0"]},
+            {"ip_cidr":ANY_IP},
             {"ip_is_private":true,"invert":true}
         ],
         "outbound":"antigravity"
-    }));
+    });
+    if smart.active_google() {
+        let mut unnamed = ag_public_ip.clone();
+        unnamed["rules"].as_array_mut().unwrap().push(json!({
+            "domain_regex": ".+", "invert": true
+        }));
+        unnamed["outbound"] = json!(MAGIC_SELECTOR);
+        rules.push(unnamed);
+    }
+    rules.push(ag_public_ip);
     rules.push(json!({ "inbound": "antigravity-client", "outbound": "direct" }));
     rules.push(json!({ "domain_suffix": ANTHROPIC, "outbound": "claude" }));
     rules.push(json!({ "domain_suffix": OPENAI, "outbound": "codex" }));
@@ -1248,10 +1264,20 @@ mod tests {
                     smart.google
                 );
                 assert!(rules.iter().all(|rule| rule["override_address"] != "youtubei.googleapis.com"));
-                assert_eq!(
-                    rules.iter().filter(|rule| rule["outbound"] == MAGIC_SELECTOR).count(),
-                    1
-                );
+                let google_route = rules.iter().position(|r| r["rule_set"] == SMART_DNS_GOOGLE);
+                assert_eq!(google_route, smart.google.then_some(i + 2));
+                if let Some(pos) = google_route {
+                    assert_eq!(rules[pos]["outbound"], MAGIC_SELECTOR);
+                    assert!(rules[pos].get("port").is_none());
+                    assert!(rules[pos].get("inbound").is_none());
+                }
+                let ag_ip = rules.iter().find(|r| r["rules"][0]["inbound"] == "antigravity-client"
+                    && r["rules"][1]["ip_cidr"] == json!(ANY_IP)).unwrap();
+                assert_eq!(ag_ip["rules"][2], json!({"ip_is_private":true,"invert":true}));
+                assert_eq!(ag_ip["outbound"], if smart.google { MAGIC_SELECTOR } else { "antigravity" });
+                if smart.google {
+                    assert_eq!(ag_ip["rules"][3], json!({"domain_regex": ".+", "invert":true}));
+                }
                 assert_eq!(cfg["dns"]["final"], "doh");
                 let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
                 assert!(dns_rules.iter().any(|rule| {
