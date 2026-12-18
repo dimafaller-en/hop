@@ -40,7 +40,7 @@ Hop — локальный прокси для Windows и Linux. Для Claude, 
 
 ## Что понадобится заранее
 
-1. **Windows 10 или 11 (64-бит).**
+1. **Windows 10 или 11 (64-бит)** либо **Linux (x86_64)** (на macOS работает скрипт `scripts/hop-unix.sh`, см. раздел [«Linux и macOS»](#linux-и-macos)).
 2. **Ссылка на ваш сервер** (арендованный VPS или выданная вам ссылка — если своего сервера ещё нет, в архиве есть скрипт `scripts/setup-vps.sh` и подробная инструкция [SERVER-SETUP.md](SERVER-SETUP.md)):
    - **UDP-сервер — рекомендуется (`hysteria2://` или `hy2://`):** с `sni` и проверкой сертификата по `pubkey-sha256` (или `insecure=1` — отключает проверку сертификата, не рекомендуется); поддерживается `obfs=salamander`.
    - **TCP-сервер — запасной (`vless://` или `trojan://`):** `VLESS` (`security=reality` или `security=tls`, транспорты `tcp`, `ws`, `grpc`) и `Trojan` (`security=tls`, транспорты `tcp`, `ws`, `grpc`).
@@ -351,11 +351,11 @@ cargo build --release -p hop --locked
 pwsh .\installer\build.ps1
 ```
 
-Готовый установщик появится в `installer\out\Hop-Setup-x64.exe` (при желании можно передать `-Version 1.0.0` и `-HopExe .\Hop.exe`).
+Готовый установщик появится в `installer\out\Hop-Setup-x64.exe` (при желании можно передать `-Version 1.5.1` и `-HopExe .\Hop.exe`).
 
 ### Автосборка релизов в GitHub Actions
 
-В репозитории настроен workflow `.github/workflows/release.yml`: при пуше тега `v*` (например, `git tag v1.0.0 && git push origin v1.0.0`) он автоматически прогоняет тесты, собирает `Hop.exe` (Windows) и `hop` (`hop-linux`), скачивает официальный `sing-box` с проверкой SHA-256 и публикует `Hop-Setup-x64.exe`, `Hop-Windows-x64.zip`, `Hop-Linux-x86_64.tar.gz`, `hop_<версия>_amd64.deb` и единый `SHA256SUMS.txt` в GitHub Releases.
+В репозитории настроен workflow `.github/workflows/release.yml`: при пуше тега `v*` (например, `git tag v1.5.1 && git push origin v1.5.1`) он автоматически прогоняет тесты, собирает `Hop.exe` (Windows) и `hop` (`hop-linux`), скачивает официальный `sing-box` с проверкой SHA-256 и публикует `Hop-Setup-x64.exe`, `Hop-Windows-x64.zip`, `Hop-Linux-x86_64.tar.gz`, `hop_<версия>_amd64.deb` и единый `SHA256SUMS.txt` в GitHub Releases.
 
 ## Разработка под другие платформы
 

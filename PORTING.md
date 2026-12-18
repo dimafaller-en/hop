@@ -4,21 +4,24 @@
 
 ## 1. Что уже есть в репозитории
 
-Репозиторий устроен как Cargo workspace из двух крейтов: кросс-платформенного ядра `hop-core/` и Windows-клиента `app/`.
+Репозиторий устроен как Cargo workspace из трёх крейтов: кросс-платформенного ядра `hop-core/`, Windows-клиента `app/` и Linux-клиента `platforms/linux/` (`hop-linux`).
 
 - **`hop-core/src/` (Rust, edition 2024)** — переиспользуемое ядро без UI и ОС-специфики:
-  - Парсеры ссылок: `hy2.rs`, `vless.rs`, `trojan.rs`.
-  - Генератор конфигурации `sing-box`: `singbox_config.rs`.
-  - Настройки, валидация портов и переносимые профили `.hop`: `settings.rs`, `profile.rs` (`HopProfile`, `ImportOutcome`).
-  - Проверка выходов и автопереключение через Clash API: `checker.rs`.
+  - Парсеры ссылок: `hy2.rs`, `vless.rs`, `trojan.rs`, `proxy_link.rs`.
+  - Генератор конфигурации `sing-box` и списки доменов Google: `singbox_config.rs`, `google_domains.txt`.
+  - Настройки, валидация портов, Smart DNS и переносимые профили `.hop` v2: `settings.rs` (`SmartDns`, `proxy_all_google`, `Servers`), `profile.rs` (`HopProfile`, `ImportOutcome`, `PROFILE_VERSION = 2`).
+  - Подписки, выбор сервера для каждого сервиса и статистика доступности: `subscription.rs`.
+  - Проверка выходов, Smart DNS (MagicDNS / свой DoH) и автопереключение через Clash API: `checker.rs`, `magic.rs`.
+  - Диагностика сервисов, сетевых конфликтов и Antigravity: `diag.rs`, `ag_diag.rs`.
   - Прозрачный SNI-пересыльщик (`127.0.0.2:443`) для DNS-подмены: `sni.rs`.
   - Фоновое обновление и проверка списка блокировки рекламы (`config/ads.srs`): `ads.rs`.
-  - Логика PAC-файла (`proxy.pac`), состояние, пути и журнал: `pac.rs`, `state.rs`, `paths.rs` (`CorePaths`), `applog.rs`.
+  - Логика PAC-файла (`proxy.pac`), состояние, пути, журнал и проверка обновлений: `pac.rs`, `state.rs`, `paths.rs` (`CorePaths`), `applog.rs`, `updater.rs`.
   - Оркестратор ядра и платформенные абстракции: `core.rs` (`Core` и трейты `Platform` / `SingBoxController`).
 - **`hop-core/tests/singbox_check.rs`** — интеграционный тест проверки сгенерированного конфига через `sing-box check`.
 - **`app/src/` (Rust, edition 2024)** — только Windows-клиент и платформенная обвязка (под замену на вашей ОС):
-  - Windows UI: `main.rs`, `view.rs`, `dialog.rs`, `popover.rs`, `logview.rs`.
-  - Платформенные модули: `netif.rs` (выбор физического интерфейса), `sysproxy.rs` (системный прокси / PAC), `autorun.rs` (автозапуск), `supervisor.rs` (запуск процесса `sing-box`), `paths.rs` (пути Windows-клиента), `platform.rs` (реализация трейтов ядра для Windows).
+  - Windows UI: `main.rs`, `view.rs`, `dialog.rs`, `dialog/smart_dns.rs`, `popover.rs`, `logview.rs`, `diagnostics.rs`, `subscriptions.rs`, `clipboard.rs`.
+  - Платформенные модули: `netif.rs` (выбор физического интерфейса), `sysproxy.rs` (системный прокси / PAC и восстановление через RunOnce), `syswatch.rs`, `autorun.rs` (автозапуск), `supervisor.rs` (запуск процесса `sing-box`), `ag.rs` и `ag/` (диагностика и запуск Antigravity), `paths.rs` (пути Windows-клиента), `platform.rs` (реализация трейтов ядра для Windows).
+- **`platforms/linux/src/` (Rust, edition 2024)** — эталонный Linux-клиент `hop` (`daemon.rs`, `ipc.rs`, `tui.rs`, `cli.rs`, `subscription.rs`, `conflicts.rs`, `sysproxy.rs`, `syswatch.rs`, `netif.rs`, `clipboard.rs`, `service.rs`, `migrate.rs`).
 - **`scripts/hop-unix.sh`** — рабочая консольная реализация для macOS (`launchd`) и Linux (`systemd --user`), на которую можно опираться при работе с путями, службами и запуском `sing-box`.
 
 Если вы пишете нативный Rust-клиент под macOS или Linux, можно подключить крейт `hop-core` и запускать ядро через `hop_core::Core::start(CorePaths, Arc<dyn Platform>)` или использовать отдельные модули (`hy2`, `vless`, `trojan`, `settings`, `singbox_config`, `checker`, `pac`) напрямую.
@@ -27,19 +30,22 @@
 
 | Подсистема | Файл в репозитории |
 | --- | --- |
-| Парсинг `hysteria2://`, `vless://`, `trojan://` | `hop-core/src/hy2.rs`, `hop-core/src/vless.rs`, `hop-core/src/trojan.rs` |
-| Генерация `sing-box.json` и списки доменов | `hop-core/src/singbox_config.rs` |
+| Парсинг `hysteria2://`, `vless://`, `trojan://` и прокси-ссылок | `hop-core/src/hy2.rs`, `hop-core/src/vless.rs`, `hop-core/src/trojan.rs`, `hop-core/src/proxy_link.rs` |
+| Генерация `sing-box.json` и списки доменов | `hop-core/src/singbox_config.rs`, `hop-core/src/google_domains.txt` |
 | Интеграционная проверка конфига через `sing-box check` | `hop-core/tests/singbox_check.rs` |
-| Настройки, пресеты и валидация портов | `hop-core/src/settings.rs` |
-| Экспорт и импорт переносимых профилей `.hop` | `hop-core/src/profile.rs` |
-| Проверка выходов и Clash API (`PUT /proxies/{group}`) | `hop-core/src/checker.rs` |
+| Настройки, Smart DNS, пресеты и валидация портов | `hop-core/src/settings.rs` |
+| Экспорт и импорт переносимых профилей `.hop` v2 | `hop-core/src/profile.rs` |
+| Подписки, выбор сервера по сервису и статистика доступности | `hop-core/src/subscription.rs` |
+| Проверка выходов, Smart DNS и Clash API (`PUT /proxies/{group}`) | `hop-core/src/checker.rs`, `hop-core/src/magic.rs` |
+| Диагностика сервисов, сетевых конфликтов и Antigravity | `hop-core/src/diag.rs`, `hop-core/src/ag_diag.rs` |
 | SNI-пересыльщик для DNS-подмены (`127.0.0.2:443`) | `hop-core/src/sni.rs` |
 | Блокировка рекламы (`config/ads.srs`, `sing-geosite`) | `hop-core/src/ads.rs` |
 | Логика PAC-файла (`proxy.pac`) | `hop-core/src/pac.rs` |
-| Состояние, журнал и пути ядра (`CorePaths`) | `hop-core/src/state.rs`, `hop-core/src/applog.rs`, `hop-core/src/paths.rs` |
+| Состояние, журнал, пути ядра и обновления | `hop-core/src/state.rs`, `hop-core/src/applog.rs`, `hop-core/src/paths.rs`, `hop-core/src/updater.rs` |
 | Ядро `Core` и трейты `Platform` / `SingBoxController` | `hop-core/src/core.rs` |
+| Эталонный Linux-клиент (демон, TUI, CLI) | `platforms/linux/src/` |
 | Консольный эталон для macOS / Linux | `scripts/hop-unix.sh` |
-| Windows-клиент и платформенная обвязка (не переносить на другие ОС) | `app/src/main.rs`, `view.rs`, `dialog.rs`, `popover.rs`, `logview.rs`, `netif.rs`, `sysproxy.rs`, `autorun.rs`, `supervisor.rs`, `paths.rs`, `platform.rs` |
+| Windows-клиент и платформенная обвязка (не переносить на другие ОС) | `app/src/` |
 
 ## 2. Поддерживаемые форматы серверных ссылок
 
@@ -70,20 +76,23 @@ Hop управляет одним процессом `sing-box` (в проект
 | `1411` | Выделенный вход для проверки TCP-сервера (`Own`) | `mixed` на `127.0.0.1` |
 | `1412` | Выделенный вход для проверки стороннего прокси (`Proxy`, при занятости подбирается свободный порт) | `mixed` на `127.0.0.1` |
 | `1413` | Выделенный вход для проверки UDP-сервера (`OwnUdp`) | `mixed` на `127.0.0.1` |
+| `1415` | Выделенный вход для проверки резервного TCP-сервера (`Fallback`, `chk-fallback`) | `mixed` на `127.0.0.1` |
 
-Порты `1402`, `1403`, `1411`, `1412` и `1413` зарезервированы — пользователь не должен назначать их как `main_port` или `antigravity_port`.
+Порты `1402`, `1403`, `1411`, `1412`, `1413` и `1415` зарезервированы — пользователь не должен назначать их как `main_port` или `antigravity_port`.
 
 ### Селекторы и маршрутизация
 
-- В `sing-box` создаются четыре `selector`-группы: `claude`, `codex`, `antigravity`, `custom`.
-- Доступные outbound-теги: `own-udp` (Hysteria2), `own` (VLESS/Trojan), `proxy` (универсальный локальный HTTP/SOCKS-прокси стороннего VPN), `direct`.
+- В `sing-box` создаются четыре `selector`-группы (`claude`, `codex`, `antigravity`, `custom`), а при включённом Smart DNS — также отдельный `selector` для строгого маршрута только через собственные UDP и TCP (`own-udp` / `own`).
+- Доступные outbound-теги: `own-udp` (Hysteria2), `own` (VLESS/Trojan), `fallback` (локальный резервный TCP-сервер для «Авто»), `proxy` (универсальный локальный HTTP/SOCKS-прокси стороннего VPN), серверы подписки (отдельно для каждого сервиса), `direct`.
 - Правила маршрутизации (`route.rules`):
   - Домены Anthropic (`anthropic.com`, `claude.ai`, `claude.com`, `claudeusercontent.com`, `clau.de`, `claude.site`) → `claude`.
   - Домены OpenAI (`openai.com`, `chatgpt.com`, `oaistatic.com`, `oaiusercontent.com`) → `codex`.
   - Домены Antigravity (`antigravity.google`, `antigravity.google.com`, `aicode.googleapis.com`, `businessaicode.googleapis.com`, `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `generativelanguage.googleapis.com`, а также общие Google-домены только для `inbound: antigravity`) → `antigravity`.
+  - При `proxy_all_google: true` — все известные домены Google (`google_domains.txt`), включая Поиск, Gmail и YouTube, направляются через Hop.
+  - При включённом `smart_dns` (MagicDNS `https://dns.magicdns.ru/dns-query` или свой DoH): DoH-запросы и соединения с выбранными сервисами на порту `443` идут через собственные выходы (`own-udp` / `own`); YouTube исключён, кроме входа через `accounts.youtube.com`. Если выбран Google, домены Google на портах, отличных от `443`, и подключения Antigravity по публичному IP без имени сервера на порту `1414` также остаются строго на собственных UDP и TCP (при недоступности обоих — ошибка, без ухода в `direct`, сторонний прокси, подписку или `fallback`).
   - Выбранные пресеты (`gemini`, `dev_ai`, `design`) и `custom_domains` → `custom`.
   - Остальной трафик → `direct` (включая локальные/приватные адреса).
-- Входящие порты проверки `1411`, `1412` и `1413` маршрутизируются напрямую в `own`, `proxy` и `own-udp` соответственно, чтобы проверять каждый выход независимо от текущего активного выбора.
+- Входящие порты проверки `1411`, `1412`, `1413` и `1415` маршрутизируются напрямую в `own`, `proxy`, `own-udp` и `fallback` соответственно, чтобы проверять каждый выход независимо от текущего активного выбора.
 
 ## 4. Проверка выходов и автопереключение
 
@@ -142,6 +151,14 @@ Hop управляет одним процессом `sing-box` (в проект
     "dev_ai": false,
     "design": false
   },
+  "proxy_all_google": false,
+  "smart_dns": {
+    "enabled": false,
+    "custom_url": null,
+    "google": true,
+    "openai": false,
+    "claude": false
+  },
   "custom_domains": [],
   "check_targets": {
     "anthropic": true,
@@ -160,13 +177,15 @@ Hop управляет одним процессом `sing-box` (в проект
 }
 ```
 
+- `proxy_all_google` — направляет через Hop все известные домены Google (Поиск, Gmail, YouTube и региональные адреса; по умолчанию `false`).
+- `smart_dns` — выборочный Smart DNS (`custom_url: null` означает MagicDNS `https://dns.magicdns.ru/dns-query`). Старое локальное поле `antigravity_magicdns: true` автоматически мигрируется в Smart DNS только для Google.
 - `ads_block` — включение блокировки рекламы в локальном DNS `sing-box` по списку `config/ads.srs` (по умолчанию `false`).
 - `ads_allow` — список суффиксов доменов-исключений, которые не блокируются при активной антирекламе.
 - `dns_server` и `dns_bootstrap` — опциональные поля для переопределения DoH-сервера и его bootstrap IP (если не заданы, используются `common.dot.dns.yandex.net` и `77.88.8.8`).
 
-## 7. Формат `config/servers.json`
+## 7. Формат `config/servers.json` и `config/subscription.json`
 
-Ссылки на серверы хранятся отдельно от `settings.json` (оба поля опциональны; если удалены оба — `sing-box` останавливается):
+Ссылки на серверы хранятся отдельно от `settings.json` (все поля опциональны; если удалены `own`, `own_udp` и `proxy` и при этом не активна подписка — `sing-box` останавливается):
 
 ```json
 {
@@ -177,16 +196,26 @@ Hop управляет одним процессом `sing-box` (в проект
   "own_udp": {
     "link": "hysteria2://...",
     "name": "MyVPS-UDP"
+  },
+  "proxy": {
+    "link": "socks5://127.0.0.1:10808",
+    "name": "LocalVPN"
+  },
+  "fallback": {
+    "link": "vless://...",
+    "name": "Backup-TCP"
   }
 }
 ```
+
+- Подписка (HTTPS-адрес или список ссылок до 64 серверов и 2 МиБ) и выбор режима по каждому сервису хранятся локально в `config/subscription.json`, а статистика доступности за сутки — в отдельном файле. В профиль `.hop` подписка, статистика и `fallback` не попадают.
 
 ## 8. Переносимый профиль `.hop`
 
 Для переноса конфигурации между Windows и Linux используется единый JSON-формат `.hop` (`hop-core/src/profile.rs`):
 
-- Заголовок: `"format": "hop-config"`, `"version": 1`, опциональный `"exported_at"` (RFC 3339).
-- `"settings"` — структура `Settings` (порты, пресеты, `custom_domains`, `ads_allow`, `check_targets`, `ads_block`, `system_proxy`, `exit`).
-- `"servers"` (опционально) — `Servers` (`own`, `own_udp`, `proxy`). Если поле отсутствует, при импорте текущие серверы сохраняются. На Unix файл записывается атомарно с правами `0o600`.
+- Заголовок: `"format": "hop-config"`, `"version": 2`, опциональный `"exported_at"` (RFC 3339). Профили версии `1` по-прежнему принимаются (но с запретом активного Smart DNS).
+- `"settings"` — структура `Settings` (порты, пресеты, `proxy_all_google`, `smart_dns`, `custom_domains`, `ads_allow`, `check_targets`, `ads_block`, `system_proxy`, `exit`).
+- `"servers"` (опционально) — `Servers` (`own`, `own_udp`, `proxy`; локальный `fallback` при экспорте сбрасывается в `None`). Если поле отсутствует, при импорте текущие серверы сохраняются. На Unix файл записывается атомарно с правами `0o600`.
 - **Windows:** кнопки **«Экспорт…»** и **«Импорт…»** в окне настроек (`Core::export_profile_to`, `Core::import_profile_from`).
-- **Linux:** команды `hop export <файл.hop> [--no-servers]` и `hop import <файл.hop>` (работают как через IPC работающего демона `export_profile` / `import_profile`, так и оффлайн), а также действия `[e]` и `[i]` на экране настроек TUI.
+- **Linux:** команды `hop export <файл.hop> [--no-servers]` и `hop import <файл.hop> [--allow-custom-dns]` (работают как через IPC работающего демона `export_profile` / `import_profile`, так и оффлайн), а также действия `[e]` и `[i]` на экране настроек TUI.

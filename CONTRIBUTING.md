@@ -4,24 +4,30 @@
 
 ## 1. Быстрый старт
 
-- **Cargo workspace (`hop-core/` и `app/`):** Rust, edition 2024. Из корня репозитория:
+- **Cargo workspace (`hop-core/`, `app/` и `platforms/linux/`):** Rust, edition 2024. Из корня репозитория:
   ```powershell
   # Windows (весь workspace и клиент Hop.exe)
   cargo test --workspace --locked
   cargo build --release -p hop --locked
 
-  # macOS / Linux (только кросс-платформенное ядро hop-core)
+  # Linux (кросс-платформенное ядро hop-core и демон/TUI hop-linux)
+  cargo test -p hop-core --locked
+  cargo test -p hop-linux --locked
+  cargo build --release -p hop-linux --locked
+
+  # macOS (только кросс-платформенное ядро hop-core)
   cargo test -p hop-core --locked
   cargo build --release -p hop-core --locked
   ```
-- **Другие платформы (macOS, Linux, iOS, Android):** перед началом работы обязательно прочитайте [PORTING.md](PORTING.md) — там описаны порты (`1400`, `1414`, `1402`, `1403`, `1411`, `1413`), форматы ссылок, маршрутизация `sing-box 1.14+` и схемы `settings.json` / `servers.json`.
+- **Другие платформы (macOS, Linux, iOS, Android):** перед началом работы обязательно прочитайте [PORTING.md](PORTING.md) — там описаны порты (`1400`, `1414`, `1402`, `1403`, `1411`, `1412`, `1413`, `1415`), форматы ссылок, маршрутизация `sing-box 1.14+` и схемы `settings.json` / `servers.json` / `.hop` v2.
 
 ## 2. Структура репозитория для новых платформ
 
-- `hop-core/` — общее кросс-платформенное ядро на Rust (`hy2.rs`, `vless.rs`, `trojan.rs`, `singbox_config.rs`, `settings.rs`, `checker.rs`, `pac.rs`, `state.rs`, `applog.rs`, `paths.rs`, `core.rs`).
+- `hop-core/` — общее кросс-платформенное ядро на Rust (`hy2.rs`, `vless.rs`, `trojan.rs`, `proxy_link.rs`, `singbox_config.rs`, `settings.rs`, `profile.rs`, `subscription.rs`, `magic.rs`, `checker.rs`, `diag.rs`, `ag_diag.rs`, `pac.rs`, `sni.rs`, `ads.rs`, `state.rs`, `applog.rs`, `paths.rs`, `core.rs`, `updater.rs`).
 - `app/` — текущее Windows-приложение на Rust и платформенная обвязка.
+- `platforms/linux/` — нативный Linux-клиент `hop-linux` (фоновый демон, TUI, CLI и упаковка).
 - `scripts/` — общие скрипты (серверный `setup-vps.sh`, консольный `hop-unix.sh`, упаковка релизов).
-- Новые нативные клиенты размещайте в `platforms/<os>/` (например, `platforms/macos/`, `platforms/linux/`, `platforms/ios/`, `platforms/android/`), чтобы сборка и зависимости одной ОС не мешали другим.
+- Новые нативные клиенты размещайте в `platforms/<os>/` (например, `platforms/macos/`, `platforms/ios/`, `platforms/android/`), чтобы сборка и зависимости одной ОС не мешали другим.
 - Кросс-платформенное ядро `hop-core` (`hop-core/src/`) старайтесь переиспользовать напрямую или строго соблюдать его контракты.
 
 ## 3. Как предлагать изменения (PR)
@@ -34,13 +40,13 @@
 
 ## 4. Версионирование и релизы
 
-Проект использует семантическое версионирование (**SemVer**): `vMAJOR.MINOR.PATCH` (например, `v1.0.0`, `v1.1.0`, `v1.1.1`).
+Проект использует семантическое версионирование (**SemVer**): `vMAJOR.MINOR.PATCH` (например, `v1.5.0`, `v1.5.1`).
 
-- Перед выпуском версии обновляется `version` в `app/Cargo.toml` и `hop-core/Cargo.toml` (и версии нативных клиентов, когда они появятся).
+- Перед выпуском версии обновляется `version` в `app/Cargo.toml`, `hop-core/Cargo.toml`, `platforms/linux/Cargo.toml` и `pkgver` в `platforms/linux/packaging/aur/PKGBUILD` (и версии остальных нативных клиентов, когда они появятся).
 - Релиз собирается автоматически workflow `.github/workflows/release.yml` при пуше Git-тега `v*`:
   ```bash
-  git tag v1.1.0
-  git push origin v1.1.0
+  git tag v1.5.1
+  git push origin v1.5.1
   ```
 - В каждый релиз обязательно прикладывается `SHA256SUMS.txt`.
 
@@ -52,5 +58,5 @@
 | --- | --- | --- | --- |
 | **Windows (x64)** | `Hop-Setup-x64.exe` (инсталлятор) | `Hop-Windows-x64.zip` (portable) | Инсталлятор ставит в `%LOCALAPPDATA%\Programs\Hop` (или `Program Files`), создаёт ярлыки и деинсталлятор; portable-режим уже поддерживается в `app/src/paths.rs`. |
 | **macOS** | `Hop-macOS.dmg` (Universal или `arm64`/`x64`) | — | Внутри `.app` bundle (`Hop.app`) вместе с бинарником `sing-box` в `Contents/MacOS/` и приложением-агентом в строке меню (`MenuBarExtra` / `NSStatusBar`). |
-| **Linux (x64)** | `Hop-x86_64.AppImage` | `hop_<ver>_amd64.deb` | `.AppImage` работает на любом дистрибутиве без установки; `.deb` удобен для Debian/Ubuntu (с `.desktop`-файлом, иконкой и `systemd --user` сервисом). |
+| **Linux (x64)** | `Hop-Linux-x86_64.tar.gz` (универсальный архив с `install.sh`) | `hop_<ver>_amd64.deb`, AUR (`hop-bin`) | В архив и `.deb` входят бинарник `hop`, `.desktop`-файл, иконка и `systemd --user` сервис; `PKGBUILD` лежит в `platforms/linux/packaging/aur/`. |
 | **iOS / Android** | TestFlight / App Store / `.apk` | — | Через `sing-box` `tun` inbound (`NEPacketTunnelProvider` на iOS, `VpnService` на Android). |
